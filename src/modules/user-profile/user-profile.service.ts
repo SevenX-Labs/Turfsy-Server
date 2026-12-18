@@ -7,6 +7,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { CacheService } from '../../common/services/cache.service';
 import { CreateUserProfileDto } from './dto/create-profile.dto';
+import { QuickCreateUserProfileDto } from './dto/quick-create-profile.dto';
 import { UpdateUserProfileDto } from './dto/update-profile.dto';
 import { PaymentDetailsDto } from './dto/payment-details.dto';
 import { Role, SportsType } from '@prisma/client';
@@ -122,6 +123,69 @@ export class UserProfileService {
     await this.cache.invalidate(`auth:getMe:${authId}`);
 
     return { success: true, message: 'Profile created', data: profile };
+  }
+
+  /**
+   * Minimal 1-field profile creation for Quick Scan & Book walk-in users.
+   * Auto-generates a unique username and leaves optional fields null in DB.
+   */
+  async quickCreateProfile(authId: string, dto: QuickCreateUserProfileDto) {
+    const auth = await this.prisma.auth.findUnique({
+      where: { id: authId },
+      include: { userProfile: true },
+    });
+
+    if (!auth) throw new NotFoundException('Account not found');
+    if (!auth.isVerified) {
+      throw new ForbiddenException('Please verify phone number first');
+    }
+
+    const trimmedName = dto.name.trim();
+    if (trimmedName.length < 2) {
+      throw new BadRequestException('Name must be at least 2 characters');
+    }
+
+    // Reuse existing username if profile already exists; otherwise generate a unique handle
+    let username = auth.userProfile?.username ?? null;
+    if (!username) {
+      const phoneSuffix = (auth.phone || '').replace(/[^0-9]/g, '').slice(-4) || '0000';
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const rand = Math.random().toString(36).slice(2, 6);
+        const candidate = `turfzy_${phoneSuffix}_${rand}`;
+        const collision = await this.prisma.userProfile.findUnique({
+          where: { username: candidate },
+          select: { id: true },
+        });
+        if (!collision) {
+          username = candidate;
+          break;
+        }
+      }
+      if (!username) {
+        username = `turfzy_${Date.now().toString(36)}`;
+      }
+    }
+
+    const profile = await this.prisma.userProfile.upsert({
+      where: { authId },
+      create: {
+        authId,
+        username,
+        name: trimmedName,
+        preferredSport: dto.preferredSport ?? null,
+      },
+      update: {
+        name: trimmedName,
+        ...(dto.preferredSport !== undefined && {
+          preferredSport: dto.preferredSport,
+        }),
+      },
+    });
+
+    await this.cache.invalidate(`profile:${authId}`);
+    await this.cache.invalidate(`auth:getMe:${authId}`);
+
+    return { success: true, message: 'Quick profile created', data: profile };
   }
 
   // Get profile (cached for 2 minutes)

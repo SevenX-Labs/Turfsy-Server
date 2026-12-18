@@ -569,6 +569,21 @@ export class BookingController {
     return this.bookingService.getBookedSlots(turfId, date, req.user.authId);
   }
 
+  // Public slot availability preview for QR storefront landing page (no auth required)
+  @Get('public/availability/:turfId')
+  @Throttle({ medium: { limit: 30, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  async getPublicAvailability(
+    @Param('turfId', new ParseUUIDPipe({ version: '4' })) turfId: string,
+    @Query('date') date?: string,
+  ) {
+    const targetDate = date || new Date().toISOString().split('T')[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+      throw new BadRequestException('Invalid date format. Use YYYY-MM-DD.');
+    }
+    return this.bookingService.getBookedSlots(turfId, targetDate);
+  }
+
   @Get('email-test')
   @UseGuards(JwtAuthGuard)
   @HttpCode(HttpStatus.OK)

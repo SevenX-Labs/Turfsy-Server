@@ -13,6 +13,7 @@ import {
 import { SkipThrottle } from '@nestjs/throttler';
 import { UserProfileService } from './user-profile.service';
 import { CreateUserProfileDto } from './dto/create-profile.dto';
+import { QuickCreateUserProfileDto } from './dto/quick-create-profile.dto';
 import { UpdateUserProfileDto } from './dto/update-profile.dto';
 import { PaymentDetailsDto } from './dto/payment-details.dto';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -40,6 +41,15 @@ export class UserProfileController {
   @Post()
   async createProfile(@Req() req: any, @Body() dto: CreateUserProfileDto) {
     return this.userProfileService.createProfile(req.user.authId, dto);
+  }
+
+  @Post('quick')
+  @HttpCode(HttpStatus.OK)
+  async quickCreateProfile(
+    @Req() req: any,
+    @Body() dto: QuickCreateUserProfileDto,
+  ) {
+    return this.userProfileService.quickCreateProfile(req.user.authId, dto);
   }
 
   // Unified Address Update (Called for both GPS sync and Manual House No. entry)

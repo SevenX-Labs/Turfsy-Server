@@ -166,4 +166,51 @@ describe('UserProfileService', () => {
       ).rejects.toThrow(NotFoundException);
     });
   });
+
+  describe('quickCreateProfile()', () => {
+    it('creates minimal profile with auto-generated username for verified user', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'auth-1',
+        phone: '8356093600',
+        isVerified: true,
+        userProfile: null,
+      });
+      mockPrisma.userProfile.findUnique.mockResolvedValue(null);
+      mockPrisma.userProfile.upsert.mockResolvedValue({
+        id: 'profile-quick-1',
+        authId: 'auth-1',
+        name: 'Sahil Hode',
+        username: 'turfzy_3600_abcd',
+      });
+
+      const result = await service.quickCreateProfile('auth-1', {
+        name: 'Sahil Hode',
+      });
+
+      expect(result.success).toBe(true);
+      expect(mockPrisma.userProfile.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { authId: 'auth-1' },
+          create: expect.objectContaining({
+            authId: 'auth-1',
+            name: 'Sahil Hode',
+            username: expect.stringMatching(/^turfzy_3600_/),
+          }),
+        }),
+      );
+    });
+
+    it('rejects unverified user', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'auth-1',
+        phone: '8356093600',
+        isVerified: false,
+        userProfile: null,
+      });
+
+      await expect(
+        service.quickCreateProfile('auth-1', { name: 'Sahil' }),
+      ).rejects.toThrow(ForbiddenException);
+    });
+  });
 });
