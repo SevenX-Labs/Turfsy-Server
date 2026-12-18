@@ -430,6 +430,7 @@ model Turf {
   maintenanceRecords             TurfMaintenance[]
   waitlists                      Waitlist[]
   specialEvents                  SpecialEvent[]
+  surgeSettings                  TurfSurgeSettings?
 
   @@index([ownerProfileId])
   @@index([city])
@@ -842,4 +843,26 @@ model SpecialEvent {
   @@unique([date, turfId])
   @@index([date])
   @@map("special_events")
+}
+
+model TurfSurgeSettings {
+  id                       String   @id @default(uuid())
+  turfId                   String   @unique @map("turf_id")
+  surgeEnabled             Boolean  @default(true) @map("surge_enabled")
+  maxMultiplier            Float    @default(1.3) @map("max_multiplier")
+  calendarSurgeEnabled     Boolean  @default(true) @map("calendar_surge_enabled")
+  primeEveningsEnabled     Boolean  @default(true) @map("prime_evenings_enabled")
+  fridayPrimeEnabled       Boolean  @default(true) @map("friday_prime_enabled")
+  weekendSurgeEnabled      Boolean  @default(true) @map("weekend_surge_enabled")
+  specialEventsEnabled     Boolean  @default(true) @map("special_events_enabled")
+  occupancySurgeEnabled    Boolean  @default(true) @map("occupancy_surge_enabled")
+  cancellationSurgeEnabled Boolean  @default(true) @map("cancellation_surge_enabled")
+  surgeRequireApproval     Boolean  @default(false) @map("surge_require_approval")
+  createdAt                DateTime @default(now()) @map("created_at")
+  updatedAt                DateTime @updatedAt @map("updated_at")
+
+  turf Turf @relation(fields: [turfId], references: [id], onDelete: Cascade)
+
+  @@index([turfId])
+  @@map("turf_surge_settings")
 }

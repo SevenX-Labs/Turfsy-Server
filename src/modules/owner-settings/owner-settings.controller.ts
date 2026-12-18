@@ -18,6 +18,7 @@ import { UpdateTurfSettingsDto } from './dto/turf-settings.dto';
 import { UpdatePaymentSettingsDto } from './dto/payment-settings.dto';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
 import { UpdateCancellationPolicyDto } from './dto/cancellation-policy.dto';
+import { UpdateSurgeSettingsDto } from './dto/surge-settings.dto';
 import {
   CreateMaintenanceDto,
   UpdateMaintenanceDto,
@@ -135,6 +136,33 @@ export class OwnerSettingsController {
     @Body() dto: UpdateCancellationPolicyDto,
   ) {
     return this.ownerSettingsService.updateCancellationPolicy(
+      req.user.authId,
+      turfId,
+      dto,
+    );
+  }
+
+  // --- Smart Surge Controls ---
+  @Get('surge')
+  @ApiOperation({ summary: 'Get surge pricing controls for all owner turfs' })
+  getAllSurgeSettings(@Req() req: any) {
+    return this.ownerSettingsService.getAllSurgeSettings(req.user.authId);
+  }
+
+  @Get('turf/:turfId/surge')
+  @ApiOperation({ summary: 'Get surge pricing controls for a turf' })
+  getSurgeSettings(@Req() req: any, @Param('turfId') turfId: string) {
+    return this.ownerSettingsService.getSurgeSettings(req.user.authId, turfId);
+  }
+
+  @Patch('turf/:turfId/surge')
+  @ApiOperation({ summary: 'Update surge pricing controls for a turf' })
+  updateSurgeSettings(
+    @Req() req: any,
+    @Param('turfId') turfId: string,
+    @Body() dto: UpdateSurgeSettingsDto,
+  ) {
+    return this.ownerSettingsService.updateSurgeSettings(
       req.user.authId,
       turfId,
       dto,

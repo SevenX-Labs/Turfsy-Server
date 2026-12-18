@@ -114,4 +114,19 @@ export class OwnerAnalyticsController {
       turfId,
     );
   }
+
+  @Get('surge-summary')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('OWNER')
+  async getSurgeSummary(
+    @Req() req: any,
+    @Query('turfId') turfId?: string,
+    @Query('month') month?: string,
+  ) {
+    return this.ownerAnalyticsService.getSurgeSummary(
+      req.user.authId,
+      turfId,
+      month,
+    );
+  }
 }

@@ -16,11 +16,17 @@ import {
 } from './dto/payment-settings.dto';
 import { UpdateNotificationSettingsDto } from './dto/notification-settings.dto';
 import { UpdateCancellationPolicyDto } from './dto/cancellation-policy.dto';
+import { UpdateSurgeSettingsDto } from './dto/surge-settings.dto';
 import {
   CreateMaintenanceDto,
   UpdateMaintenanceDto,
 } from './dto/maintenance.dto';
 import { AccountType, Role } from '@prisma/client';
+import {
+  getTurfSurgeConfig,
+  getTurfSurgeConfigMap,
+  upsertTurfSurgeConfig,
+} from '../booking/surge-config.helper';
 
 export function maskAccountNumber(
   accNum: string | null | undefined,
@@ -700,6 +706,95 @@ export class OwnerSettingsService {
     return {
       success: true,
       message: 'Maintenance block deleted successfully',
+    };
+  }
+
+  async getAllSurgeSettings(ownerAuthId: string) {
+    await this.ensureOwner(ownerAuthId);
+
+    const owner = await this.prisma.ownerProfile.findUnique({
+      where: { authId: ownerAuthId },
+      include: {
+        turfs: {
+          where: { deletedAt: null },
+          select: { id: true, name: true },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+    if (!owner) throw new NotFoundException('Owner profile not found');
+
+    const turfIds = owner.turfs.map((t) => t.id);
+    const configMap = await getTurfSurgeConfigMap(this.prisma, turfIds);
+
+    return {
+      success: true,
+      data: owner.turfs.map((t) => ({
+        ...configMap.get(t.id)!,
+        turfName: t.name,
+      })),
+    };
+  }
+
+  async getSurgeSettings(ownerAuthId: string, turfId: string) {
+    await this.ensureOwner(ownerAuthId);
+
+    const turf = await this.prisma.turf.findUnique({
+      where: { id: turfId },
+      include: { owner: { select: { authId: true } } },
+    });
+    if (!turf) throw new NotFoundException('Turf not found');
+    if (turf.owner.authId !== ownerAuthId) {
+      throw new ForbiddenException('You do not own this turf');
+    }
+
+    const config = await getTurfSurgeConfig(this.prisma, turfId);
+    return {
+      success: true,
+      data: { ...config, turfName: turf.name },
+    };
+  }
+
+  async updateSurgeSettings(
+    ownerAuthId: string,
+    turfId: string,
+    dto: UpdateSurgeSettingsDto,
+  ) {
+    await this.ensureOwner(ownerAuthId);
+
+    const owner = await this.prisma.ownerProfile.findUnique({
+      where: { authId: ownerAuthId },
+      include: {
+        turfs: {
+          where: { deletedAt: null },
+          select: { id: true, name: true },
+        },
+      },
+    });
+    if (!owner) throw new NotFoundException('Owner profile not found');
+
+    const targetTurf = owner.turfs.find((t) => t.id === turfId);
+    if (!targetTurf) {
+      const exists = await this.prisma.turf.findUnique({ where: { id: turfId } });
+      if (!exists) throw new NotFoundException('Turf not found');
+      throw new ForbiddenException('You do not own this turf');
+    }
+
+    const { applyToAllTurfs, ...patch } = dto;
+    const targetIds = applyToAllTurfs ? owner.turfs.map((t) => t.id) : [turfId];
+
+    const updatedConfigs = await Promise.all(
+      targetIds.map((id) => upsertTurfSurgeConfig(this.prisma, id, patch)),
+    );
+
+    const primary = updatedConfigs[0];
+    return {
+      success: true,
+      message: applyToAllTurfs
+        ? 'Surge controls updated for all your turfs'
+        : 'Surge controls updated successfully',
+      data: { ...primary, turfName: targetTurf.name },
+      allConfigs: updatedConfigs,
     };
   }
 }

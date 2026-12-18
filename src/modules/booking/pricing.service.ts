@@ -1,5 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  TurfSurgeConfig,
+  clampSurgeMultiplier,
+  getTurfSurgeConfig,
+} from './surge-config.helper';
 
 const EVENING_WINDOW_START = 18; // 18:00
 const EVENING_WINDOW_END = 24; // 00:00 (next day)
@@ -11,54 +16,88 @@ export class PricingService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  async getCalendarMultiplier(
-    date: Date,
-    startTime: string,
-    turfId: string,
-  ): Promise<{ multiplier: number; reason: string }> {
-    const normalizedDate = new Date(date);
-    normalizedDate.setHours(0, 0, 0, 0);
+  private resolveCalendarSlotMultiplier(
+    dayOfWeek: number,
+    startHour: number,
+    specialEvent: { multiplier: number; eventType: string; title: string } | null,
+    config: TurfSurgeConfig,
+  ): { multiplier: number; reason: string } {
+    if (!config.surgeEnabled || !config.calendarSurgeEnabled) {
+      return { multiplier: 1.0, reason: 'Calendar Surge Off' };
+    }
 
-    const specialEvent = await this.prisma.specialEvent.findFirst({
-      where: {
-        date: normalizedDate,
-        OR: [{ turfId }, { turfId: null }],
-      },
-      orderBy: { turfId: 'desc' }, // prefer turf-specific over global
-    });
-
-    if (specialEvent) {
+    if (specialEvent && config.specialEventsEnabled) {
       return {
         multiplier: specialEvent.multiplier,
         reason: `${specialEvent.eventType}: ${specialEvent.title}`,
       };
     }
 
-    const dayOfWeek = date.getDay(); // 0=Sun, 5=Fri, 6=Sat
-    const startHour = parseInt(startTime.split(':')[0], 10);
-
-    // Weekend Prime: Sat–Sun, 18:00–00:00 (Sat-Sun only)
+    // Weekend Prime: Sat–Sun, 18:00–00:00
     if ([0, 6].includes(dayOfWeek) && startHour >= 18) {
-      return { multiplier: 1.5, reason: 'Weekend Prime' };
+      return config.weekendSurgeEnabled
+        ? { multiplier: 1.5, reason: 'Weekend Prime' }
+        : { multiplier: 1.0, reason: 'Weekend Surge Off' };
     }
 
     // Weekend Day: Sat–Sun, 06:00–18:00
     if ([0, 6].includes(dayOfWeek) && startHour < 18) {
-      return { multiplier: 1.2, reason: 'Weekend Day' };
+      return config.weekendSurgeEnabled
+        ? { multiplier: 1.2, reason: 'Weekend Day' }
+        : { multiplier: 1.0, reason: 'Weekend Surge Off' };
     }
 
     // Friday Prime: Fri, 18:00–00:00
     if (dayOfWeek === 5 && startHour >= 18) {
-      return { multiplier: 1.4, reason: 'Friday Prime' };
+      return config.fridayPrimeEnabled
+        ? { multiplier: 1.4, reason: 'Friday Prime' }
+        : { multiplier: 1.0, reason: 'Friday Prime Off' };
     }
 
-    // Weekday Prime: Mon–Thu, 18:00–00:00 (Mon-Thu only)
+    // Weekday Prime: Mon–Thu, 18:00–00:00
     if ([1, 2, 3, 4].includes(dayOfWeek) && startHour >= 18) {
-      return { multiplier: 1.3, reason: 'Weekday Prime' };
+      return config.primeEveningsEnabled
+        ? { multiplier: 1.3, reason: 'Weekday Prime' }
+        : { multiplier: 1.0, reason: 'Prime Evenings Off' };
     }
 
     // Weekday Day: Mon–Fri, 06:00–18:00
     return { multiplier: 1.0, reason: 'Weekday Day' };
+  }
+
+  async getCalendarMultiplier(
+    date: Date,
+    startTime: string,
+    turfId: string,
+    surgeConfig?: TurfSurgeConfig,
+  ): Promise<{ multiplier: number; reason: string }> {
+    const config = surgeConfig || (await getTurfSurgeConfig(this.prisma, turfId));
+    if (!config.surgeEnabled || !config.calendarSurgeEnabled) {
+      return { multiplier: 1.0, reason: 'Calendar Surge Off' };
+    }
+
+    const normalizedDate = new Date(date);
+    normalizedDate.setHours(0, 0, 0, 0);
+
+    const specialEvent = config.specialEventsEnabled
+      ? await this.prisma.specialEvent.findFirst({
+          where: {
+            date: normalizedDate,
+            OR: [{ turfId }, { turfId: null }],
+          },
+          orderBy: { turfId: 'desc' }, // prefer turf-specific over global
+        })
+      : null;
+
+    const dayOfWeek = date.getDay(); // 0=Sun, 5=Fri, 6=Sat
+    const startHour = parseInt(startTime.split(':')[0], 10);
+
+    return this.resolveCalendarSlotMultiplier(
+      dayOfWeek,
+      startHour,
+      specialEvent,
+      config,
+    );
   }
 
   async getClusterOccupancySurge(
@@ -125,51 +164,79 @@ export class PricingService {
       };
     }
 
+    const surgeConfig = await getTurfSurgeConfig(this.prisma, params.turfId);
+
+    // Master Surge OFF: charge base rate with no multipliers
+    if (!surgeConfig.surgeEnabled) {
+      return {
+        finalPrice: basePriceForDuration,
+        basePrice: params.basePrice,
+        calendarMultiplier: 1.0,
+        calendarReason: 'Smart Surge Off',
+        occupancySurgeMultiplier: 1.0,
+        totalSurgeMultiplier: 1.0,
+        badge: null,
+        occupancyPercent: 0,
+      };
+    }
+
     // Post-cancellation slot released to public after 10 min
-    if (params.isPostCancellationPublic) {
-      const finalPrice = Math.round(basePriceForDuration * 1.2);
+    if (params.isPostCancellationPublic && surgeConfig.cancellationSurgeEnabled) {
+      const cappedCancellation = clampSurgeMultiplier(1.2, surgeConfig);
+      const finalPrice = Math.round(basePriceForDuration * cappedCancellation);
       return {
         finalPrice,
         basePrice: params.basePrice,
         calendarMultiplier: 1.0,
         calendarReason: 'Post-Cancellation Surge',
-        occupancySurgeMultiplier: 1.2,
-        totalSurgeMultiplier: 1.2,
-        badge: '🔥 Last-Minute Hot Slot',
+        occupancySurgeMultiplier: cappedCancellation,
+        totalSurgeMultiplier: cappedCancellation,
+        badge: cappedCancellation > 1.0 ? '🔥 Last-Minute Hot Slot' : null,
         occupancyPercent: 0,
       };
     }
 
-    const calendar = await this.getCalendarMultiplier(
-      params.date,
-      params.startTime,
-      params.turfId,
-    );
+    const [calendar, occupancyRaw] = await Promise.all([
+      this.getCalendarMultiplier(
+        params.date,
+        params.startTime,
+        params.turfId,
+        surgeConfig,
+      ),
+      this.getClusterOccupancySurge(params.turfId, params.date),
+    ]);
 
-    const occupancy = await this.getClusterOccupancySurge(
-      params.turfId,
-      params.date,
-    );
+    const occupancyMultiplier = surgeConfig.occupancySurgeEnabled
+      ? occupancyRaw.multiplier
+      : 1.0;
+    const occupancyBadge = surgeConfig.occupancySurgeEnabled
+      ? occupancyRaw.badge
+      : null;
 
-    const totalMultiplier = calendar.multiplier * occupancy.multiplier;
+    const totalMultiplier = clampSurgeMultiplier(
+      calendar.multiplier * occupancyMultiplier,
+      surgeConfig,
+    );
     let finalPrice = Math.round(basePriceForDuration * totalMultiplier);
     if (totalMultiplier > 1.0 && finalPrice <= basePriceForDuration && basePriceForDuration > 0) {
       finalPrice = basePriceForDuration + 1;
     }
 
     const badge =
-      occupancy.badge ||
-      (calendar.multiplier > 1.0 ? `⚡ ${calendar.reason}` : null);
+      totalMultiplier <= 1.0
+        ? null
+        : occupancyBadge ||
+          (calendar.multiplier > 1.0 ? `⚡ ${calendar.reason}` : null);
 
     return {
       finalPrice,
       basePrice: params.basePrice,
       calendarMultiplier: calendar.multiplier,
       calendarReason: calendar.reason,
-      occupancySurgeMultiplier: occupancy.multiplier,
+      occupancySurgeMultiplier: occupancyMultiplier,
       totalSurgeMultiplier: totalMultiplier,
       badge,
-      occupancyPercent: occupancy.occupancyPercent,
+      occupancyPercent: occupancyRaw.occupancyPercent,
     };
   }
 
@@ -196,43 +263,50 @@ export class PricingService {
     normalizedDate.setHours(0, 0, 0, 0);
 
     // Fetch all required data in parallel to avoid N+1 sequential DB queries
-    const [occupancy, specialEvent, activeBookings, waitlistEntries, expiredWaitlists] =
-      await Promise.all([
-        this.getClusterOccupancySurge(turfId, date),
-        this.prisma.specialEvent.findFirst({
-          where: {
-            date: normalizedDate,
-            OR: [{ turfId }, { turfId: null }],
+    const [
+      surgeConfig,
+      occupancy,
+      specialEvent,
+      activeBookings,
+      waitlistEntries,
+      expiredWaitlists,
+    ] = await Promise.all([
+      getTurfSurgeConfig(this.prisma, turfId),
+      this.getClusterOccupancySurge(turfId, date),
+      this.prisma.specialEvent.findFirst({
+        where: {
+          date: normalizedDate,
+          OR: [{ turfId }, { turfId: null }],
+        },
+        orderBy: { turfId: 'desc' },
+      }),
+      this.prisma.booking.findMany({
+        where: {
+          turfId,
+          bookingDate: normalizedDate,
+          bookingStatus: {
+            notIn: ['CANCELLED', 'NO_SHOW', 'REJECTED'] as any[],
           },
-          orderBy: { turfId: 'desc' },
-        }),
-        this.prisma.booking.findMany({
-          where: {
-            turfId,
-            bookingDate: normalizedDate,
-            bookingStatus: {
-              notIn: ['CANCELLED', 'NO_SHOW', 'REJECTED'] as any[],
-            },
-          },
-          select: { startTime: true, endTime: true },
-        }),
-        this.prisma.waitlist.findMany({
-          where: {
-            turfId,
-            bookingDate: normalizedDate,
-            status: 'WAITING',
-          },
-          select: { startTime: true },
-        }),
-        this.prisma.waitlist.findMany({
-          where: {
-            turfId,
-            bookingDate: normalizedDate,
-            status: 'EXPIRED',
-          },
-          select: { startTime: true },
-        }),
-      ]);
+        },
+        select: { startTime: true, endTime: true },
+      }),
+      this.prisma.waitlist.findMany({
+        where: {
+          turfId,
+          bookingDate: normalizedDate,
+          status: 'WAITING',
+        },
+        select: { startTime: true },
+      }),
+      this.prisma.waitlist.findMany({
+        where: {
+          turfId,
+          bookingDate: normalizedDate,
+          status: 'EXPIRED',
+        },
+        select: { startTime: true },
+      }),
+    ]);
 
     // Generate 1-hour slots from openTime to closeTime
     const slots: Array<{
@@ -272,34 +346,38 @@ export class PricingService {
         expiredWaitlists.some((w) => w.startTime === startTimeStr) && !isBooked;
 
       // In-memory calendar surge computation (0 DB roundtrips)
-      let calendarMultiplier = 1.0;
-      let calendarReason = 'Weekday Day';
+      const calendar = this.resolveCalendarSlotMultiplier(
+        dayOfWeek,
+        hour,
+        specialEvent,
+        surgeConfig,
+      );
+      const occupancyMultiplier =
+        surgeConfig.surgeEnabled && surgeConfig.occupancySurgeEnabled
+          ? occupancy.multiplier
+          : 1.0;
+      const occupancyBadge =
+        surgeConfig.surgeEnabled && surgeConfig.occupancySurgeEnabled
+          ? occupancy.badge
+          : null;
 
-      if (specialEvent) {
-        calendarMultiplier = specialEvent.multiplier;
-        calendarReason = `${specialEvent.eventType}: ${specialEvent.title}`;
-      } else if ([0, 6].includes(dayOfWeek) && hour >= 18) {
-        calendarMultiplier = 1.5;
-        calendarReason = 'Weekend Prime';
-      } else if ([0, 6].includes(dayOfWeek) && hour < 18) {
-        calendarMultiplier = 1.2;
-        calendarReason = 'Weekend Day';
-      } else if (dayOfWeek === 5 && hour >= 18) {
-        calendarMultiplier = 1.4;
-        calendarReason = 'Friday Prime';
-      } else if ([1, 2, 3, 4].includes(dayOfWeek) && hour >= 18) {
-        calendarMultiplier = 1.3;
-        calendarReason = 'Weekday Prime';
-      }
-
-      let totalSurgeMultiplier = calendarMultiplier * occupancy.multiplier;
+      let totalSurgeMultiplier = clampSurgeMultiplier(
+        calendar.multiplier * occupancyMultiplier,
+        surgeConfig,
+      );
       let badge: string | null =
-        occupancy.badge ||
-        (calendarMultiplier > 1.0 ? `⚡ ${calendarReason}` : null);
+        totalSurgeMultiplier <= 1.0
+          ? null
+          : occupancyBadge ||
+            (calendar.multiplier > 1.0 ? `⚡ ${calendar.reason}` : null);
 
-      if (isPostCancellationPublic) {
-        totalSurgeMultiplier = 1.2;
-        badge = '🔥 Last-Minute Hot Slot';
+      if (
+        isPostCancellationPublic &&
+        surgeConfig.surgeEnabled &&
+        surgeConfig.cancellationSurgeEnabled
+      ) {
+        totalSurgeMultiplier = clampSurgeMultiplier(1.2, surgeConfig);
+        badge = totalSurgeMultiplier > 1.0 ? '🔥 Last-Minute Hot Slot' : null;
       }
 
       let finalPrice = Math.round(weekdayDayPrice * totalSurgeMultiplier);
