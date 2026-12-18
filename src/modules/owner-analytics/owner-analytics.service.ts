@@ -537,6 +537,7 @@ export class OwnerAnalyticsService {
             const startTime = `${String(h).padStart(2, '0')}:00`;
             const timeLabel = this.formatHourLabel(startTime);
             const dayLabel = fullDayNames[dow];
+            const extraPct = Math.round((effectiveMult - 1) * 100);
             warning = {
               turfId: turf.id,
               turfName: turf.name,
@@ -545,7 +546,7 @@ export class OwnerAnalyticsService {
               startTime,
               currentMultiplier: effectiveMult,
               suggestedCap: 1.2,
-              message: `${dayLabel} ${timeLabel} surge (${effectiveMult}x) has no booking yet. Reduce cap to 1.2x?`,
+              message: `${dayLabel} ${timeLabel} has +${extraPct}% extra price and no booking yet. Lower max extra to +20%?`,
             };
             break;
           }
