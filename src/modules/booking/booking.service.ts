@@ -212,6 +212,38 @@ export class BookingService {
   //    Layer 8: PIN Security (crypto.randomInt)
   //    Layer 10: Input Sanitization (DTO validated upstream)
   // ═══════════════════════════════════════════════════════
+  /**
+   * Returns current wall-clock date/time components in IST (Asia/Kolkata),
+   * independent of the host OS timezone (e.g. Render running in UTC).
+   */
+  private getIstNowInfo(now: Date = new Date()): {
+    dateStr: string;
+    todayDate: Date;
+    currentMins: number;
+  } {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+
+    const get = (type: string) =>
+      parts.find((p) => p.type === type)?.value || '00';
+    const hour = Number(get('hour')) % 24;
+    const minute = Number(get('minute'));
+    const dateStr = `${get('year')}-${get('month')}-${get('day')}`;
+
+    return {
+      dateStr,
+      todayDate: new Date(dateStr),
+      currentMins: hour * 60 + minute,
+    };
+  }
+
   async createBooking(
     authId: string,
     dto: {
@@ -291,35 +323,33 @@ export class BookingService {
         );
       }
 
-      // ── Prevent past-date bookings ──
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      if (bookingDate < today) {
+      // ── Prevent past-date bookings (in IST) ──
+      const {
+        dateStr: istTodayStr,
+        todayDate: today,
+        currentMins,
+      } = this.getIstNowInfo();
+      const bookingDateStr = dto.bookingDate?.includes('T')
+        ? dto.bookingDate.slice(0, 10)
+        : bookingDate.toISOString().slice(0, 10);
+      if (bookingDateStr < istTodayStr) {
         throw new BadRequestException('Cannot book for a past date');
       }
 
       // ── Limit booking window to 90 days ──
       const maxBookingDate = new Date(today);
       maxBookingDate.setDate(maxBookingDate.getDate() + 90);
-      const bookingDateCheck = new Date(bookingDate);
-      bookingDateCheck.setHours(0, 0, 0, 0);
+      const bookingDateCheck = new Date(bookingDateStr);
       if (bookingDateCheck > maxBookingDate) {
         throw new BadRequestException(
           'Cannot book slots beyond the 90-day window',
         );
       }
 
-      // ── Enforce minimum 1-hour advance booking for same-day ──
-      const now = new Date();
-      const bookingDateNorm = new Date(bookingDate);
-      bookingDateNorm.setHours(0, 0, 0, 0);
-      const todayNorm = new Date(now);
-      todayNorm.setHours(0, 0, 0, 0);
-
-      if (bookingDateNorm.getTime() === todayNorm.getTime()) {
+      // ── Enforce minimum advance booking for same-day (in IST) ──
+      if (bookingDateStr === istTodayStr) {
         const [sH, sM] = dto.startTime.split(':').map(Number);
         const slotStartMins = sH * 60 + sM;
-        const currentMins = now.getHours() * 60 + now.getMinutes();
         const minAdvanceMins = currentMins + MIN_ADVANCE_BOOKING_MINS;
 
         if (slotStartMins < minAdvanceMins) {
@@ -795,15 +825,11 @@ export class BookingService {
 
     const isWeekend = this.isWeekend(bookingDate);
 
-    // ── Calculate minimum bookable time for same-day bookings ──
-    // Rule: Must book at least 30 minutes BEFORE the slot start time.
-    // e.g., For an 11:00 AM slot, booking closes at 10:30 AM.
-    // So any slot whose startTime < (now + 30 minutes) is NOT available.
-    const now = new Date();
-    const todayDate = new Date(now);
-    todayDate.setHours(0, 0, 0, 0);
-    const requestedDate = new Date(bookingDate);
-    requestedDate.setHours(0, 0, 0, 0);
+    // ── Calculate minimum bookable time for same-day bookings (in IST) ──
+    const { dateStr: istTodayStr, currentMins } = this.getIstNowInfo();
+    const requestedDateStr = date.includes('T')
+      ? date.slice(0, 10)
+      : bookingDate.toISOString().slice(0, 10);
 
     let minBookableTime: string | null = null;
     const allSlots: {
@@ -812,8 +838,7 @@ export class BookingService {
       isExpired?: boolean;
     }[] = [...bookings];
 
-    if (requestedDate.getTime() === todayDate.getTime()) {
-      const currentMins = now.getHours() * 60 + now.getMinutes();
+    if (requestedDateStr === istTodayStr) {
       const minStartMins = currentMins + MIN_ADVANCE_BOOKING_MINS;
       // Round UP to next 30-minute boundary for clean UX
       const roundedMins = Math.ceil(minStartMins / 30) * 30;
