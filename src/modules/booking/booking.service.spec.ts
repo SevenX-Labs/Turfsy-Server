@@ -46,6 +46,7 @@ describe('BookingService - Platform Fee Slabs', () => {
     },
     auth: {
       findUnique: jest.fn(),
+      create: jest.fn(),
       update: jest.fn(),
     },
     lateCancellationHistory: {
@@ -1356,6 +1357,131 @@ describe('BookingService - Platform Fee Slabs', () => {
       expect(res.disabledUntil).toBeDefined();
       expect(mockPrisma.lateCancellationHistory.create).toHaveBeenCalled();
       expect(mockPrisma.auth.update).toHaveBeenCalled();
+    });
+  });
+
+  describe('Owner Walk-in Booking (Phone Linked)', () => {
+    const tomorrowStr = new Date(Date.now() + 2 * 24 * 3600 * 1000)
+      .toISOString()
+      .split('T')[0];
+
+    const ownerTurf = {
+      id: '11111111-1111-4111-8111-111111111111',
+      name: 'SY Turf',
+      status: 'ACTIVE',
+      openTime: '06:00',
+      closeTime: '23:00',
+      minSlotDurationMins: 60,
+      weekdayDayPrice: 800,
+      weekendDayPrice: 1000,
+      weekdayNightPrice: 1200,
+      weekendNightPrice: 1500,
+      paymentPreferences: ['FULL_ONLINE'],
+      bookingApprovalType: 'MANUAL',
+      owner: { authId: 'owner-auth-id' },
+    };
+
+    beforeEach(() => {
+      mockPrisma.turf.findUnique.mockResolvedValue(ownerTurf);
+      mockPrisma.turfMaintenance.findFirst.mockResolvedValue(null);
+      mockPrisma.$queryRawUnsafe.mockResolvedValue([]);
+    });
+
+    it('should pre-create profileless USER Auth for a new walk-in phone and confirm immediately', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue(null);
+      mockPrisma.auth.create.mockResolvedValue({
+        id: 'new-customer-auth-id',
+        phone: '9876543210',
+        role: 'USER',
+        isVerified: false,
+      });
+      mockPrisma.booking.create.mockImplementation(({ data }) =>
+        Promise.resolve({
+          id: 'walkin-booking-uuid',
+          ...data,
+        }),
+      );
+
+      const res = await service.createOwnerWalkInBooking('owner-auth-id', {
+        turfId: ownerTurf.id,
+        bookingDate: tomorrowStr,
+        startTime: '18:00',
+        endTime: '19:00',
+        durationMins: 60,
+        customerName: 'Rahul Sharma',
+        customerPhone: '9876543210',
+        amount: 650,
+        sport: 'Cricket',
+        notes: 'Desk cash',
+      });
+
+      expect(res.success).toBe(true);
+      expect(mockPrisma.auth.create).toHaveBeenCalledWith({
+        data: {
+          phone: '9876543210',
+          role: 'USER',
+          isVerified: false,
+        },
+      });
+      expect(mockPrisma.booking.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            userId: 'new-customer-auth-id',
+            bookingStatus: 'CONFIRMED',
+            paymentType: 'FULL_CASH',
+            amount: 650,
+          }),
+        }),
+      );
+      expect(res.data.walkInLinkedNewUser).toBe(true);
+      expect(res.data.isWalkIn).toBe(true);
+      expect(res.data.userName).toBe('Rahul Sharma');
+      expect(res.data.userPhone).toBe('9876543210');
+      expect(res.data.sport).toBe('Cricket');
+    });
+
+    it('should reuse existing Auth record when customer phone is already in DB', async () => {
+      mockPrisma.auth.create.mockClear();
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'existing-user-auth-id',
+        phone: '9876543210',
+        role: 'USER',
+      });
+      mockPrisma.booking.create.mockImplementation(({ data }) =>
+        Promise.resolve({
+          id: 'walkin-booking-uuid-2',
+          ...data,
+        }),
+      );
+
+      const res = await service.createOwnerWalkInBooking('owner-auth-id', {
+        turfId: ownerTurf.id,
+        bookingDate: tomorrowStr,
+        startTime: '19:00',
+        endTime: '20:00',
+        durationMins: 60,
+        customerName: 'Rahul Sharma',
+        customerPhone: '9876543210',
+      });
+
+      expect(res.success).toBe(true);
+      expect(mockPrisma.auth.create).not.toHaveBeenCalled();
+      expect(res.data.userId).toBe('existing-user-auth-id');
+      expect(res.data.walkInLinkedNewUser).toBe(false);
+    });
+
+    it('should reject walk-in booking if requester does not own the turf', async () => {
+      await expect(
+        service.createOwnerWalkInBooking('other-owner-auth-id', {
+          turfId: ownerTurf.id,
+          bookingDate: tomorrowStr,
+          startTime: '18:00',
+          endTime: '19:00',
+          durationMins: 60,
+          customerName: 'Rahul Sharma',
+          customerPhone: '9876543210',
+        }),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 });

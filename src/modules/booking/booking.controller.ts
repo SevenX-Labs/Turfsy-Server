@@ -33,6 +33,7 @@ import {
   RebookBookingDto,
   ManualCheckInDto,
   JoinWaitlistDto,
+  CreateOwnerWalkInDto,
 } from './dto/booking.dto';
 import { ApiTags, ApiBearerAuth } from '@nestjs/swagger';
 
@@ -251,6 +252,27 @@ export class BookingController {
   @HttpCode(HttpStatus.OK)
   async getOwnerBookings(@Req() req: any) {
     return this.bookingService.getOwnerBookings(req.user.authId);
+  }
+
+  // ──────────────────────────────────────────────
+  // 6.1b OWNER: CREATE WALK-IN BOOKING FOR CUSTOMER PHONE
+  // POST /api/v3/booking/owner/walk-in
+  // ──────────────────────────────────────────────
+  @Post('owner/walk-in')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('OWNER')
+  @Throttle({ medium: { limit: 20, ttl: 60000 } })
+  @HttpCode(HttpStatus.CREATED)
+  async createOwnerWalkInBooking(
+    @Req() req: any,
+    @Body() dto: CreateOwnerWalkInDto,
+  ) {
+    const ip = req.ip || req.connection?.remoteAddress;
+    return this.bookingService.createOwnerWalkInBooking(
+      req.user.authId,
+      dto,
+      ip,
+    );
   }
 
   // ──────────────────────────────────────────────

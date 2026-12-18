@@ -244,6 +244,190 @@ export class BookingService {
     };
   }
 
+  /**
+   * Validates turf status, maintenance blocks, IST booking date/time window,
+   * operating hours, and minimum slot duration. Shared by user & owner walk-in flows.
+   */
+  private async validateTurfAndSlotWindow(
+    dto: {
+      turfId: string;
+      bookingDate: string;
+      startTime: string;
+      endTime: string;
+      durationMins?: number;
+    },
+    minAdvanceMinsRequired: number,
+  ) {
+    const turf = await this.prisma.turf.findUnique({
+      where: { id: dto.turfId },
+      include: { owner: true },
+    });
+    if (!turf) throw new NotFoundException('Turf not found');
+    if (turf.status !== 'ACTIVE') {
+      throw new BadRequestException('Turf is not currently available');
+    }
+
+    const bookingDate = new Date(dto.bookingDate);
+
+    // ── Check if Turf is in Maintenance for the bookingDate ──
+    const checkDate = new Date(dto.bookingDate);
+    checkDate.setHours(12, 0, 0, 0);
+    const maintenanceBlock = await this.prisma.turfMaintenance.findFirst({
+      where: {
+        turfId: dto.turfId,
+        startDate: { lte: checkDate },
+        endDate: { gte: checkDate },
+      },
+    });
+    if (maintenanceBlock) {
+      throw new BadRequestException(
+        'Turf is unavailable due to maintenance.',
+      );
+    }
+
+    // ── Prevent past-date bookings (in IST) ──
+    const {
+      dateStr: istTodayStr,
+      todayDate: today,
+      currentMins,
+    } = this.getIstNowInfo();
+    const bookingDateStr = dto.bookingDate?.includes('T')
+      ? dto.bookingDate.slice(0, 10)
+      : bookingDate.toISOString().slice(0, 10);
+    if (bookingDateStr < istTodayStr) {
+      throw new BadRequestException('Cannot book for a past date');
+    }
+
+    // ── Limit booking window to 90 days ──
+    const maxBookingDate = new Date(today);
+    maxBookingDate.setDate(maxBookingDate.getDate() + 90);
+    const bookingDateCheck = new Date(bookingDateStr);
+    if (bookingDateCheck > maxBookingDate) {
+      throw new BadRequestException(
+        'Cannot book slots beyond the 90-day window',
+      );
+    }
+
+    // ── Enforce same-day cutoff in IST ──
+    if (bookingDateStr === istTodayStr) {
+      const [sH, sM] = dto.startTime.split(':').map(Number);
+      const slotStartMins = sH * 60 + sM;
+      const cutoffMins = currentMins + minAdvanceMinsRequired;
+
+      if (slotStartMins < cutoffMins) {
+        const cutoffH = Math.floor(cutoffMins / 60);
+        const cutoffM = cutoffMins % 60;
+        const cutoffStr = `${cutoffH.toString().padStart(2, '0')}:${cutoffM.toString().padStart(2, '0')}`;
+        throw new BadRequestException(
+          minAdvanceMinsRequired > 0
+            ? `Bookings must be made at least ${minAdvanceMinsRequired} minutes in advance. Earliest available start time for today is ${cutoffStr}.`
+            : `This slot has already started or closed for today. Earliest available start time is after ${cutoffStr}.`,
+        );
+      }
+    }
+
+    // ── Flexible Operating Hours logic ──
+    const is24Hour = turf.openTime === turf.closeTime;
+    const isOvernight = turf.closeTime < turf.openTime;
+
+    const isTimeInWindow = (time: string) => {
+      if (is24Hour) return true;
+      return isOvernight
+        ? time >= turf.openTime || time <= turf.closeTime
+        : time >= turf.openTime && time <= turf.closeTime;
+    };
+
+    if (!isTimeInWindow(dto.startTime) || !isTimeInWindow(dto.endTime)) {
+      throw new BadRequestException(
+        `Turf is closed. Operating hours: ${turf.openTime} - ${turf.closeTime}`,
+      );
+    }
+
+    if (
+      !is24Hour &&
+      isOvernight &&
+      dto.startTime <= turf.closeTime &&
+      dto.endTime >= turf.openTime
+    ) {
+      throw new BadRequestException(
+        `Turf is closed between ${turf.closeTime} and ${turf.openTime}`,
+      );
+    }
+
+    if (!is24Hour && !isOvernight && dto.startTime >= dto.endTime) {
+      throw new BadRequestException('End time must be after start time');
+    }
+
+    if (dto.durationMins! < turf.minSlotDurationMins) {
+      throw new BadRequestException(
+        `Minimum slot duration is ${turf.minSlotDurationMins} minutes`,
+      );
+    }
+
+    return { turf, bookingDate };
+  }
+
+  /**
+   * Acquires a slot lock, checks overlapping bookings FOR UPDATE inside a transaction,
+   * and creates the Booking row atomically.
+   */
+  private async createBookingWithSlotLock(params: {
+    lockUserId: string;
+    dto: {
+      turfId: string;
+      bookingDate: string;
+      startTime: string;
+      endTime: string;
+      durationMins: number;
+    };
+    bookingDate: Date;
+    createData: Record<string, any>;
+    confirmImmediately: boolean;
+  }) {
+    const slotLock = await this.acquireSlotLock(params.lockUserId, params.dto);
+
+    let booking: any;
+    try {
+      booking = await this.prisma.$transaction(async (tx) => {
+        const overlapping = await tx.$queryRawUnsafe<any[]>(
+          `SELECT id FROM bookings
+           WHERE turf_id = $1
+           AND booking_date = $2
+           AND booking_status IN ('PENDING', 'PENDING_APPROVAL', 'CONFIRMED')
+           AND start_time < $3
+           AND end_time > $4
+           FOR UPDATE`,
+          params.dto.turfId,
+          params.bookingDate,
+          params.dto.endTime,
+          params.dto.startTime,
+        );
+
+        if (overlapping && overlapping.length > 0) {
+          throw new BadRequestException('Slot already booked');
+        }
+
+        return tx.booking.create({
+          data: params.createData as any,
+        });
+      });
+    } catch (error) {
+      await this.prisma.slotLock.deleteMany({ where: { id: slotLock.id } });
+      throw error;
+    }
+
+    await this.prisma.slotLock.update({
+      where: { id: slotLock.id },
+      data: { bookingId: booking.id },
+    });
+
+    if (params.confirmImmediately) {
+      await this.releaseSlotLockForBooking(booking);
+    }
+
+    return booking;
+  }
+
   async createBooking(
     authId: string,
     dto: {
@@ -297,110 +481,10 @@ export class BookingService {
       // ── Strip HTML tags from notes ──
       const sanitizedNotes = dto.notes ? this.stripHtml(dto.notes) : undefined;
 
-      const turf = await this.prisma.turf.findUnique({
-        where: { id: dto.turfId },
-        include: { owner: true },
-      });
-      if (!turf) throw new NotFoundException('Turf not found');
-      if (turf.status !== 'ACTIVE')
-        throw new BadRequestException('Turf is not currently available');
-
-      const bookingDate = new Date(dto.bookingDate);
-
-      // ── Check if Turf is in Maintenance for the bookingDate ──
-      const checkDate = new Date(dto.bookingDate);
-      checkDate.setHours(12, 0, 0, 0);
-      const maintenanceBlock = await this.prisma.turfMaintenance.findFirst({
-        where: {
-          turfId: dto.turfId,
-          startDate: { lte: checkDate },
-          endDate: { gte: checkDate },
-        },
-      });
-      if (maintenanceBlock) {
-        throw new BadRequestException(
-          'Turf is unavailable due to maintenance.',
-        );
-      }
-
-      // ── Prevent past-date bookings (in IST) ──
-      const {
-        dateStr: istTodayStr,
-        todayDate: today,
-        currentMins,
-      } = this.getIstNowInfo();
-      const bookingDateStr = dto.bookingDate?.includes('T')
-        ? dto.bookingDate.slice(0, 10)
-        : bookingDate.toISOString().slice(0, 10);
-      if (bookingDateStr < istTodayStr) {
-        throw new BadRequestException('Cannot book for a past date');
-      }
-
-      // ── Limit booking window to 90 days ──
-      const maxBookingDate = new Date(today);
-      maxBookingDate.setDate(maxBookingDate.getDate() + 90);
-      const bookingDateCheck = new Date(bookingDateStr);
-      if (bookingDateCheck > maxBookingDate) {
-        throw new BadRequestException(
-          'Cannot book slots beyond the 90-day window',
-        );
-      }
-
-      // ── Enforce minimum advance booking for same-day (in IST) ──
-      if (bookingDateStr === istTodayStr) {
-        const [sH, sM] = dto.startTime.split(':').map(Number);
-        const slotStartMins = sH * 60 + sM;
-        const minAdvanceMins = currentMins + MIN_ADVANCE_BOOKING_MINS;
-
-        if (slotStartMins < minAdvanceMins) {
-          const cutoffH = Math.floor(minAdvanceMins / 60);
-          const cutoffM = minAdvanceMins % 60;
-          const cutoffStr = `${cutoffH.toString().padStart(2, '0')}:${cutoffM.toString().padStart(2, '0')}`;
-          throw new BadRequestException(
-            `Bookings must be made at least ${MIN_ADVANCE_BOOKING_MINS} minutes in advance. Earliest available start time for today is ${cutoffStr}.`,
-          );
-        }
-      }
-
-      // ── Flexible Operating Hours logic ──
-      const is24Hour = turf.openTime === turf.closeTime;
-      const isOvernight = turf.closeTime < turf.openTime;
-
-      const isTimeInWindow = (time: string) => {
-        if (is24Hour) return true; // Open 24/7
-        return isOvernight
-          ? time >= turf.openTime || time <= turf.closeTime
-          : time >= turf.openTime && time <= turf.closeTime;
-      };
-
-      if (!isTimeInWindow(dto.startTime) || !isTimeInWindow(dto.endTime)) {
-        throw new BadRequestException(
-          `Turf is closed. Operating hours: ${turf.openTime} - ${turf.closeTime}`,
-        );
-      }
-
-      // Gap check: Ensure booking doesn't cross the closed period (only for non-24h overnight)
-      if (
-        !is24Hour &&
-        isOvernight &&
-        dto.startTime <= turf.closeTime &&
-        dto.endTime >= turf.openTime
-      ) {
-        throw new BadRequestException(
-          `Turf is closed between ${turf.closeTime} and ${turf.openTime}`,
-        );
-      }
-
-      // For same-day turfs, ensure start < end
-      if (!is24Hour && !isOvernight && dto.startTime >= dto.endTime) {
-        throw new BadRequestException('End time must be after start time');
-      }
-
-      if (dto.durationMins! < turf.minSlotDurationMins) {
-        throw new BadRequestException(
-          `Minimum slot duration is ${turf.minSlotDurationMins} minutes`,
-        );
-      }
+      const { turf, bookingDate } = await this.validateTurfAndSlotWindow(
+        dto,
+        MIN_ADVANCE_BOOKING_MINS,
+      );
 
       // ── Layer 4: Server-side dynamic price calculation (NEVER from client) ──
       // Check if this is a waitlist claim
@@ -497,72 +581,42 @@ export class BookingService {
         depositAmount = 0;
       }
 
-      const slotLock = await this.acquireSlotLock(authId, {
-        turfId: dto.turfId,
-        bookingDate: dto.bookingDate,
-        startTime: dto.startTime,
-        endTime: dto.endTime,
-        durationMins: dto.durationMins as number,
-      });
-
-      let booking;
-      try {
-        booking = await this.prisma.$transaction(async (tx) => {
-          // FOR UPDATE lock on conflicting bookings
-          const overlapping = await tx.$queryRawUnsafe<any[]>(
-            `SELECT id FROM bookings
-           WHERE turf_id = $1
-           AND booking_date = $2
-           AND booking_status IN ('PENDING', 'PENDING_APPROVAL', 'CONFIRMED')
-           AND start_time < $3
-           AND end_time > $4
-           FOR UPDATE`,
-            dto.turfId,
-            bookingDate,
-            dto.endTime,
-            dto.startTime,
-          );
-
-          if (overlapping && overlapping.length > 0) {
-            throw new BadRequestException('Slot already booked');
-          }
-
-          return tx.booking.create({
-            data: {
-              userId: authId,
-              turfId: dto.turfId,
-              bookingDate,
-              startTime: dto.startTime,
-              endTime: dto.endTime,
-              durationMins: dto.durationMins,
-              paymentType: dto.paymentType,
-              amount,
-              groundCharge: turfPrice,
-              platformFee,
-              depositAmount,
-              notes: sanitizedNotes,
-              basePrice: Math.round(turf.weekdayDayPrice),
-              surgeMultiplier: dynamicPricing.totalSurgeMultiplier,
-              surgeBadge: dynamicPricing.badge,
-              isWaitlistClaim,
-              bookingStatus:
-                dto.paymentType === PaymentType.FULL_CASH
-                  ? turf.bookingApprovalType === 'MANUAL'
-                    ? 'PENDING_APPROVAL'
-                    : 'CONFIRMED'
-                  : 'PENDING',
-              paymentStatus: 'PENDING',
-            } as any,
-          });
-        });
-      } catch (error) {
-        await this.prisma.slotLock.deleteMany({ where: { id: slotLock.id } });
-        throw error;
-      }
-
-      await this.prisma.slotLock.update({
-        where: { id: slotLock.id },
-        data: { bookingId: booking.id },
+      const booking = await this.createBookingWithSlotLock({
+        lockUserId: authId,
+        dto: {
+          turfId: dto.turfId,
+          bookingDate: dto.bookingDate,
+          startTime: dto.startTime,
+          endTime: dto.endTime,
+          durationMins: dto.durationMins as number,
+        },
+        bookingDate,
+        confirmImmediately: dto.paymentType === PaymentType.FULL_CASH,
+        createData: {
+          userId: authId,
+          turfId: dto.turfId,
+          bookingDate,
+          startTime: dto.startTime,
+          endTime: dto.endTime,
+          durationMins: dto.durationMins,
+          paymentType: dto.paymentType,
+          amount,
+          groundCharge: turfPrice,
+          platformFee,
+          depositAmount,
+          notes: sanitizedNotes,
+          basePrice: Math.round(turf.weekdayDayPrice),
+          surgeMultiplier: dynamicPricing.totalSurgeMultiplier,
+          surgeBadge: dynamicPricing.badge,
+          isWaitlistClaim,
+          bookingStatus:
+            dto.paymentType === PaymentType.FULL_CASH
+              ? turf.bookingApprovalType === 'MANUAL'
+                ? 'PENDING_APPROVAL'
+                : 'CONFIRMED'
+              : 'PENDING',
+          paymentStatus: 'PENDING',
+        },
       });
 
       // Mark waitlist claim if applicable
@@ -571,11 +625,6 @@ export class BookingService {
           where: { id: activeWaitlistClaim.id },
           data: { status: 'CLAIMED' },
         });
-      }
-
-      // For FULL_CASH, we confirm immediately, so release the lock
-      if (dto.paymentType === PaymentType.FULL_CASH) {
-        await this.releaseSlotLockForBooking(booking);
       }
 
       // ── Layer 12: Secure Logging ──
@@ -676,6 +725,179 @@ export class BookingService {
           onlinePayable,
           paymentPreferences: turf.paymentPreferences,
           advancePercentage: 30,
+        },
+      };
+    } finally {
+      if (lockValue) await this.redisService.releaseLock(lockKey, lockValue);
+    }
+  }
+
+  /**
+   * Creates an owner desk walk-in booking linked to the customer's phone Auth record
+   * (creating a lightweight USER Auth row without UserProfile if the phone is new so
+   * first-time OTP onboarding still sees isNewUser: true while surfacing the booking & QR).
+   */
+  async createOwnerWalkInBooking(
+    ownerAuthId: string,
+    dto: {
+      turfId: string;
+      bookingDate: string;
+      startTime: string;
+      endTime: string;
+      durationMins?: number;
+      customerName: string;
+      customerPhone: string;
+      amount?: number;
+      sport?: string;
+      notes?: string;
+    },
+    ip?: string,
+  ) {
+    await this.rateLimiter.check(
+      `owner:${ownerAuthId}:walk-in`,
+      RATE_LIMITS.CREATE_BOOKING,
+    );
+
+    const lockKey = `booking:lock:${dto.turfId}:${dto.bookingDate}:${dto.startTime}:${dto.endTime}`;
+    const lockValue = await this.redisService.acquireLock(lockKey, 30000);
+    if (!lockValue) {
+      throw new ConflictException(
+        'This slot is currently being booked by someone else. Please try again.',
+      );
+    }
+
+    try {
+      const normalizedInput = {
+        ...dto,
+        paymentType: PaymentType.FULL_CASH,
+      };
+      this.validateBasicInputs(normalizedInput);
+
+      const { turf, bookingDate } = await this.validateTurfAndSlotWindow(
+        normalizedInput,
+        0,
+      );
+
+      if (turf.owner.authId !== ownerAuthId) {
+        throw new ForbiddenException('You do not own this turf');
+      }
+
+      const rawDigits = dto.customerPhone.replace(/\D/g, '');
+      const normalizedPhone =
+        rawDigits.length > 10 && rawDigits.startsWith('91')
+          ? rawDigits.slice(2)
+          : rawDigits.length > 10 && rawDigits.startsWith('0')
+            ? rawDigits.slice(1)
+            : rawDigits;
+
+      if (!/^[6-9]\d{9}$/.test(normalizedPhone)) {
+        throw new BadRequestException(
+          'Enter a valid 10-digit Indian mobile number',
+        );
+      }
+
+      // Resolve existing customer Auth or pre-provision a profileless USER row by phone
+      let customerAuth = await this.prisma.auth.findUnique({
+        where: { phone: normalizedPhone },
+      });
+      const isNewCustomerAuth = !customerAuth;
+      if (!customerAuth) {
+        customerAuth = await this.prisma.auth.create({
+          data: {
+            phone: normalizedPhone,
+            role: 'USER',
+            isVerified: false,
+          },
+        });
+      }
+
+      const dynamicPricing = await this.pricingService.calculateSlotPrice({
+        turfId: dto.turfId,
+        basePrice: turf.weekdayDayPrice,
+        date: bookingDate,
+        startTime: dto.startTime,
+        durationMins: normalizedInput.durationMins!,
+      });
+
+      const finalAmount =
+        typeof dto.amount === 'number' && !Number.isNaN(dto.amount) && dto.amount >= 0
+          ? Math.round(dto.amount)
+          : dynamicPricing.finalPrice;
+
+      const cleanName = this.stripHtml(dto.customerName.trim());
+      const cleanSport = dto.sport ? this.stripHtml(dto.sport.trim()) : undefined;
+      const cleanExtra = dto.notes ? this.stripHtml(dto.notes.trim()) : undefined;
+      const formattedNotes = [
+        `Walk-in: ${cleanName} (${normalizedPhone})`,
+        cleanSport ? `Sport: ${cleanSport}` : null,
+        cleanExtra || null,
+      ]
+        .filter(Boolean)
+        .join(' | ')
+        .slice(0, 200);
+
+      const booking = await this.createBookingWithSlotLock({
+        lockUserId: customerAuth.id,
+        dto: {
+          turfId: dto.turfId,
+          bookingDate: dto.bookingDate,
+          startTime: dto.startTime,
+          endTime: dto.endTime,
+          durationMins: normalizedInput.durationMins as number,
+        },
+        bookingDate,
+        confirmImmediately: true,
+        createData: {
+          userId: customerAuth.id,
+          turfId: dto.turfId,
+          bookingDate,
+          startTime: dto.startTime,
+          endTime: dto.endTime,
+          durationMins: normalizedInput.durationMins,
+          paymentType: PaymentType.FULL_CASH,
+          amount: finalAmount,
+          groundCharge: finalAmount,
+          platformFee: 0,
+          depositAmount: 0,
+          notes: formattedNotes,
+          basePrice: Math.round(turf.weekdayDayPrice),
+          surgeMultiplier: dynamicPricing.totalSurgeMultiplier,
+          surgeBadge: dynamicPricing.badge,
+          isWaitlistClaim: false,
+          bookingStatus: 'CONFIRMED',
+          paymentStatus: 'PENDING',
+        },
+      });
+
+      this.paymentLogger.log({
+        userId: customerAuth.id,
+        bookingId: booking.id,
+        turfId: dto.turfId,
+        action: 'create-booking',
+        amount: finalAmount,
+        ip,
+        result: 'SUCCESS',
+      });
+
+      this.triggerPushNotification(
+        customerAuth.id,
+        'Booking Confirmed',
+        `Walk-in booking confirmed at ${turf.name} for ${dto.startTime}. Show QR or phone at venue.`,
+        {
+          type: 'BOOKING_CONFIRMED',
+          bookingId: booking.id,
+        },
+      );
+
+      return {
+        success: true,
+        message: isNewCustomerAuth
+          ? 'Walk-in booking confirmed. Customer will see this ticket & QR automatically when signing in with this phone number.'
+          : 'Walk-in booking confirmed and linked to customer account.',
+        data: {
+          ...this.enrichOwnerBooking(booking),
+          walkInLinkedNewUser: isNewCustomerAuth,
+          remainingAtTurf: finalAmount,
         },
       };
     } finally {
@@ -2409,6 +2631,30 @@ export class BookingService {
   // 5.5 OWNER: GET ALL BOOKINGS FOR OWNED TURFS
   //     Layer 1: OWNER role + turf ownership filtering
   // ═══════════════════════════════════════════════════════
+  private enrichOwnerBooking<T extends Record<string, any>>(booking: T) {
+    const rawNotes = typeof booking.notes === 'string' ? booking.notes.trim() : '';
+    const walkInMatch = rawNotes.match(
+      /^Walk-in:\s*(.+?)\s*\(([0-9+\-\s]{7,15})\)\s*(?:\|\s*Sport:\s*([^|.]+))?\s*(?:[.|]\s*(.*))?$/i,
+    );
+
+    const isWalkIn = Boolean(walkInMatch);
+    const walkInCustomerName = walkInMatch?.[1]?.trim() || null;
+    const walkInCustomerPhone = walkInMatch?.[2]?.trim() || null;
+    const walkInSport = walkInMatch?.[3]?.trim() || null;
+
+    return {
+      ...booking,
+      displayId: this.formatBookingId(booking.id),
+      isWalkIn,
+      walkInCustomerName,
+      walkInCustomerPhone,
+      sport: walkInSport || booking.sport,
+      userName: walkInCustomerName || booking.user?.userProfile?.name || 'Customer',
+      userPhone: walkInCustomerPhone || booking.user?.phone,
+      userEmail: isWalkIn ? null : booking.user?.userProfile?.email,
+    };
+  }
+
   async getOwnerBookings(ownerAuthId: string) {
     const bookings = await this.prisma.booking.findMany({
       take: 100, // Maximum cap to prevent DoS via OOM exhaustion
@@ -2428,12 +2674,7 @@ export class BookingService {
 
     return {
       success: true,
-      data: bookings.map((b) => ({
-        ...b,
-        displayId: this.formatBookingId(b.id),
-        userName: b.user?.userProfile?.name || 'Customer',
-        userPhone: b.user?.phone,
-      })),
+      data: bookings.map((b) => this.enrichOwnerBooking(b)),
     };
   }
 
@@ -2454,12 +2695,11 @@ export class BookingService {
       turf: { owner: { authId: ownerAuthId } },
     };
 
-    const now = new Date();
-    const todayStr = now.toISOString().split('T')[0];
+    const { dateStr: todayStr, todayDate } = this.getIstNowInfo();
 
     // Status filtering
     if (status === 'upcoming') {
-      where.bookingDate = { gte: new Date(todayStr) };
+      where.bookingDate = { gte: todayDate };
       where.bookingStatus = {
         in: ['CONFIRMED', 'PENDING', 'PENDING_APPROVAL'],
       };
@@ -2473,17 +2713,17 @@ export class BookingService {
     if (date) {
       where.bookingDate = new Date(date);
     } else if (time === 'today') {
-      where.bookingDate = new Date(todayStr);
+      where.bookingDate = todayDate;
     } else if (time === 'tomorrow') {
-      const tomorrow = new Date();
+      const tomorrow = new Date(todayDate);
       tomorrow.setDate(tomorrow.getDate() + 1);
-      where.bookingDate = new Date(tomorrow.toISOString().split('T')[0]);
+      where.bookingDate = tomorrow;
     } else if (time === 'week') {
-      const weekEnd = new Date();
+      const weekEnd = new Date(todayDate);
       weekEnd.setDate(weekEnd.getDate() + 7);
       where.bookingDate = {
-        gte: new Date(todayStr),
-        lte: new Date(weekEnd.toISOString().split('T')[0]),
+        gte: todayDate,
+        lte: weekEnd,
       };
     }
 
@@ -2500,12 +2740,7 @@ export class BookingService {
 
     return {
       success: true,
-      data: bookings.map((b) => ({
-        ...b,
-        displayId: this.formatBookingId(b.id),
-        userName: b.user?.userProfile?.name || 'Customer',
-        userPhone: b.user?.phone,
-      })),
+      data: bookings.map((b) => this.enrichOwnerBooking(b)),
     };
   }
 
@@ -2596,13 +2831,7 @@ export class BookingService {
 
     return {
       success: true,
-      data: {
-        ...booking,
-        displayId: this.formatBookingId(booking.id),
-        userName: booking.user?.userProfile?.name || 'Customer',
-        userPhone: booking.user?.phone,
-        userEmail: booking.user?.userProfile?.email,
-      },
+      data: this.enrichOwnerBooking(booking),
     };
   }
 
@@ -2610,8 +2839,7 @@ export class BookingService {
   // 5.8 OWNER: GET ACTIVE BOOKINGS (TODAY)
   // ═══════════════════════════════════════════════════════
   async getOwnerActiveBookings(ownerAuthId: string) {
-    const now = new Date();
-    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const { todayDate: today } = this.getIstNowInfo();
 
     const bookings = await this.prisma.booking.findMany({
       where: {
@@ -2631,12 +2859,7 @@ export class BookingService {
     return {
       success: true,
       count: bookings.length,
-      data: bookings.map((b) => ({
-        ...b,
-        displayId: this.formatBookingId(b.id),
-        userName: b.user?.userProfile?.name || 'Customer',
-        userPhone: b.user?.phone,
-      })),
+      data: bookings.map((b) => this.enrichOwnerBooking(b)),
     };
   }
 
