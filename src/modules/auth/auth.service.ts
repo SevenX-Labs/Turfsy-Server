@@ -19,6 +19,7 @@ import { LoginDto } from './dto/login.dto';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResendOtpDto } from './dto/resend-otp.dto';
 import { DeleteAccountDto } from './dto/delete-account.dto';
+import { RestoreAccountDto } from './dto/restore-account.dto';
 import { CreateMpinDto } from './dto/create-mpin.dto';
 import { VerifyMpinDto } from './dto/verify-mpin.dto';
 import { ChangeMpinDto } from './dto/change-mpin.dto';
@@ -248,9 +249,13 @@ export class AuthService {
         data: { isActive: true, deletedAt: null },
       });
     }
-    if (auth && !auth.isActive && auth.deletedAt) {
+    const pendingDeletion = !!auth && !auth.isActive && !!auth.deletedAt;
+    if (pendingDeletion && auth!.role !== role) {
+      // Don't switch roles on an account that is waiting to be erased.
       throw new ForbiddenException(
-        'This account has been deleted. Please contact support if you believe this is a mistake.',
+        `This account is scheduled for deletion. Open the Turfzy ${
+          auth!.role === Role.OWNER ? 'Partner' : 'player'
+        } app to restore it.`,
       );
     }
     if (!auth) {
@@ -266,7 +271,7 @@ export class AuthService {
       });
     }
 
-    if (!auth.isActive) {
+    if (!auth.isActive && !pendingDeletion) {
       throw new UnauthorizedException('Account is deactivated');
     }
 
@@ -393,10 +398,89 @@ export class AuthService {
     await this.cacheService.invalidate(`otp_verify_attempts:${phone}`);
     await this.cacheService.invalidate(lockKey);
 
+    // Account deleted within the last 30 days: ask the user whether to restore
+    // it instead of signing them in. POST /restore-account completes the login.
+    if (!auth.isActive && auth.deletedAt) {
+      const restoreToken = crypto.randomUUID();
+      await this.cacheService.set(
+        `restore:${auth.id}`,
+        { restoreToken, role },
+        1000 * 60 * 10,
+      );
+      this.logger.log({ event: 'restore_offered', authId: auth.id, role });
+      return {
+        ...this.buildDeletionResponse(auth.deletedAt),
+        success: true,
+        message: 'This account is scheduled for deletion',
+        pendingDeletion: true,
+        restoreToken,
+        role,
+      };
+    }
+
+    return this.completeLogin(auth, role, otpPayload.sessionToken);
+  }
+
+  // ─────────────────────────────────────────
+  // POST /restore-account — cancel a pending deletion and sign in
+  // ─────────────────────────────────────────
+
+  async restoreAccount(dto: RestoreAccountDto) {
+    const auth = await this.prisma.auth.findUnique({
+      where: { phone: dto.phone },
+      include: { userProfile: true, ownerProfile: true },
+    });
+    if (!auth) {
+      throw new NotFoundException('Account not found');
+    }
+
+    const pending = await this.cacheService.get<{
+      restoreToken: string;
+      role: Role;
+    }>(`restore:${auth.id}`);
+    if (!pending || pending.restoreToken !== dto.restoreToken) {
+      throw new UnauthorizedException(
+        'This restore request has expired. Please log in again.',
+      );
+    }
+    await this.cacheService.invalidate(`restore:${auth.id}`);
+
+    if (!auth.isActive && auth.deletedAt) {
+      const deletedAt = auth.deletedAt;
+      await this.prisma.$transaction(async (tx) => {
+        await tx.auth.update({
+          where: { id: auth.id },
+          data: { isActive: true, deletedAt: null },
+        });
+        // Bring back only the venues hidden by this deletion
+        await tx.turf.updateMany({
+          where: { owner: { authId: auth.id }, deletedAt },
+          data: { deletedAt: null },
+        });
+      });
+      await this.cacheService.invalidate(`auth:getMe:${auth.id}`);
+      this.logger.log({ event: 'account_restored', authId: auth.id });
+    }
+
+    const result = await this.completeLogin(
+      auth,
+      pending.role,
+      crypto.randomUUID(),
+    );
+    return { ...result, message: 'Account restored successfully', restored: true };
+  }
+
+  private async completeLogin(
+    auth: { id: string; phone: string; userProfile: unknown; ownerProfile: unknown },
+    role: Role,
+    sessionToken: string,
+  ) {
+    const phone = auth.phone;
+
     // Store verified session token in Redis for deleteAccount check
     await this.cacheService.set(
       `otp:verified:${auth.id}`,
-      otpPayload.sessionToken,
+      sessionToken,
       1000 * 60 * 60 * 24,
     ); // 24 hours
 
@@ -443,7 +527,7 @@ export class AuthService {
       message: 'OTP verified successfully',
       accessToken: token,
       // One-time token proving a fresh OTP check; required by DELETE /delete-account.
-      sessionToken: otpPayload.sessionToken,
+      sessionToken,
       role,
       isNewUser,
       auth: {

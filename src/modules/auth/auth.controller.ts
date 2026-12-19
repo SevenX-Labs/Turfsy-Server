@@ -17,6 +17,7 @@ import { LoginDto } from './dto/login.dto';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResendOtpDto } from './dto/resend-otp.dto';
 import { DeleteAccountDto } from './dto/delete-account.dto';
+import { RestoreAccountDto } from './dto/restore-account.dto';
 import { CreateMpinDto } from './dto/create-mpin.dto';
 import { VerifyMpinDto } from './dto/verify-mpin.dto';
 import { ChangeMpinDto } from './dto/change-mpin.dto';
@@ -165,6 +166,22 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   async logout(@Req() req: any) {
     return this.authService.logout(req.user.sessionId);
+  }
+
+  @Post('restore-account')
+  @Throttle({ strict: { limit: 5, ttl: 60000 } })
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Cancel a pending deletion (within 30 days) and sign in. Needs restoreToken from verify-otp.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Account restored; same shape as verify-otp',
+  })
+  @ApiResponse({ status: 401, description: 'Restore token missing or expired' })
+  async restoreAccount(@Body() dto: RestoreAccountDto) {
+    return this.authService.restoreAccount(dto);
   }
 
   @Delete('delete-account')

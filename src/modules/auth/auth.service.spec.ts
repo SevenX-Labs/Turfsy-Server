@@ -9,6 +9,7 @@ import {
   HttpException,
   NotFoundException,
   UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
@@ -232,8 +233,32 @@ describe('AuthService', () => {
       );
 
       expect(result.success).toBe(true);
-      expect(result.accessToken).toBe('mocked.jwt.token');
+      expect((result as any).accessToken).toBe('mocked.jwt.token');
       expect(result.role).toBe(Role.USER);
+    });
+
+    it('offers a restore instead of a session for an account pending deletion', async () => {
+      const deletedAt = new Date('2026-12-01T00:00:00Z');
+      mockPrisma.auth.findUnique.mockResolvedValueOnce({
+        id: 'auth-1', phone: '9876543210', isActive: false, deletedAt,
+        userProfile: {}, ownerProfile: null,
+      });
+      mockCache.get.mockImplementation(async (key: string) => {
+        if (key.startsWith('otp_verify_attempts:')) return null;
+        return { code: 'hashed', attempts: 0, sessionToken: 'token' };
+      });
+      (bcrypt.compare as jest.Mock).mockResolvedValue(true);
+
+      const result: any = await service.verifyOtp(
+        { phone: '9876543210', otp: '123456' },
+        Role.USER,
+      );
+
+      expect(result.pendingDeletion).toBe(true);
+      expect(result.restoreToken).toEqual(expect.any(String));
+      expect(result.accessToken).toBeUndefined();
+      expect(result.permanentDeletionAt).toEqual(new Date('2026-12-31T00:00:00Z'));
+      expect(mockPrisma.session.create).not.toHaveBeenCalled();
     });
 
     it('should throw NotFoundException if account not found', async () => {
@@ -394,6 +419,67 @@ describe('AuthService', () => {
       await expect(
         service.deleteAccount('bad-id', { sessionToken: 'token' }),
       ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('restoreAccount()', () => {
+    const deletedAt = new Date('2026-12-01T00:00:00Z');
+    const pendingAuth = {
+      id: 'auth-1', phone: '9876543210', isActive: false, deletedAt,
+      userProfile: null, ownerProfile: {},
+    };
+    const token = '11111111-1111-4111-8111-111111111111';
+
+    it('reactivates the account, restores its venues and signs in', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue(pendingAuth);
+      mockCache.get.mockResolvedValueOnce({ restoreToken: token, role: Role.OWNER });
+      mockPrisma.session.create.mockResolvedValue({ id: 'session-1' });
+
+      const result: any = await service.restoreAccount({ phone: '9876543210', restoreToken: token });
+
+      expect(mockPrisma.auth.update).toHaveBeenCalledWith({
+        where: { id: 'auth-1' },
+        data: { isActive: true, deletedAt: null },
+      });
+      expect(mockPrisma.turf.updateMany).toHaveBeenCalledWith({
+        where: { owner: { authId: 'auth-1' }, deletedAt },
+        data: { deletedAt: null },
+      });
+      expect(result.restored).toBe(true);
+      expect(result.accessToken).toBe('mocked.jwt.token');
+      expect(result.role).toBe(Role.OWNER);
+    });
+
+    it('rejects a wrong or expired restore token', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue(pendingAuth);
+      mockCache.get.mockResolvedValueOnce(undefined);
+
+      await expect(
+        service.restoreAccount({ phone: '9876543210', restoreToken: token }),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(mockPrisma.auth.update).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('login() for accounts pending deletion', () => {
+    it('sends an OTP so the user can restore', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'auth-1', phone: '9876543210', isActive: false, deletedAt: new Date(), role: Role.USER,
+      });
+      (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-otp');
+
+      const res = await service.login({ phone: '9876543210' }, '', '', Role.USER);
+      expect(res.success).toBe(true);
+    });
+
+    it('refuses to switch role on a deleted account', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'auth-1', phone: '9876543210', isActive: false, deletedAt: new Date(), role: Role.OWNER,
+      });
+
+      await expect(
+        service.login({ phone: '9876543210' }, '', '', Role.USER),
+      ).rejects.toThrow(ForbiddenException);
     });
   });
 
