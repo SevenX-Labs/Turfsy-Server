@@ -10,6 +10,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CacheService } from '../../common/services/cache.service';
@@ -32,6 +33,8 @@ export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private readonly OTP_EXPIRY_SECONDS = 180;
   private readonly RESEND_LIMIT_SECONDS = 60;
+  /** Days a self-deleted account stays inactive before it is permanently erased. */
+  static readonly ACCOUNT_DELETION_GRACE_DAYS = 30;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -217,6 +220,11 @@ export class AuthService {
     await this.enforceOtpRateLimits(phone, ip);
 
     let auth = await this.prisma.auth.findUnique({ where: { phone } });
+    if (auth && !auth.isActive && auth.deletedAt) {
+      throw new ForbiddenException(
+        'This account has been deleted. Please contact support if you believe this is a mistake.',
+      );
+    }
     if (!auth) {
       // First time user — create auth record with this role
       auth = await this.prisma.auth.create({
@@ -406,6 +414,8 @@ export class AuthService {
       success: true,
       message: 'OTP verified successfully',
       accessToken: token,
+      // One-time token proving a fresh OTP check; required by DELETE /delete-account.
+      sessionToken: otpPayload.sessionToken,
       role,
       isNewUser,
       auth: {
@@ -554,46 +564,119 @@ export class AuthService {
     // Invalidate the verified token from cache
     await this.cacheService.invalidate(`otp:verified:${authId}`);
 
-    // Hard-delete account from DB.
-    // Most related records are removed via FK onDelete: Cascade from Auth.
-    // SlotLock has no declared relation in Prisma schema, so clean it manually.
-    const ownerProfile = await this.prisma.ownerProfile.findUnique({
-      where: { authId },
-      select: { id: true },
-    });
+    if (!auth.isActive && auth.deletedAt) {
+      return this.buildDeletionResponse(auth.deletedAt);
+    }
 
-    const ownerTurfIds = ownerProfile
-      ? (
-          await this.prisma.turf.findMany({
-            where: { ownerProfileId: ownerProfile.id },
-            select: { id: true },
-          })
-        ).map((t) => t.id)
-      : [];
+    // Soft delete: the account is deactivated now and permanently erased by
+    // purgeDeletedAccounts() once the grace period has passed.
+    const deletedAt = new Date();
 
     await this.prisma.$transaction(async (tx) => {
-      // Remove slot locks created by this user
-      await (tx as any).slotLock.deleteMany({
-        where: { userId: authId },
+      await tx.auth.update({
+        where: { id: authId },
+        data: { isActive: false, deletedAt, expoPushToken: null },
       });
 
-      // Remove slot locks against owner's turfs (if owner account)
+      // Sign the account out everywhere
+      await tx.session.updateMany({
+        where: { authId, revokedAt: null },
+        data: { revokedAt: deletedAt },
+      });
+
+      // Stop push notifications
+      await tx.fcmDevice.updateMany({
+        where: { authId },
+        data: { isActive: false },
+      });
+
+      // Hide an owner's venues from customers straight away
+      await tx.turf.updateMany({
+        where: { owner: { authId }, deletedAt: null },
+        data: { deletedAt },
+      });
+    });
+
+    await this.cacheService.invalidate(`auth:getMe:${authId}`);
+    this.logger.log({ event: 'account_soft_deleted', authId, role: auth.role });
+
+    return this.buildDeletionResponse(deletedAt);
+  }
+
+  private buildDeletionResponse(deletedAt: Date) {
+    const permanentDeletionAt = new Date(
+      deletedAt.getTime() +
+        AuthService.ACCOUNT_DELETION_GRACE_DAYS * 24 * 60 * 60 * 1000,
+    );
+    return {
+      success: true,
+      message: 'Account deleted successfully',
+      deletedAt,
+      permanentDeletionAt,
+    };
+  }
+
+  // ─────────────────────────────────────────
+  // CRON: permanently erase accounts deleted more than 30 days ago
+  // ─────────────────────────────────────────
+
+  @Cron(CronExpression.EVERY_DAY_AT_3AM)
+  async purgeDeletedAccounts() {
+    const cutoff = new Date(
+      Date.now() -
+        AuthService.ACCOUNT_DELETION_GRACE_DAYS * 24 * 60 * 60 * 1000,
+    );
+
+    const expired = await this.prisma.auth.findMany({
+      where: { isActive: false, deletedAt: { lte: cutoff } },
+      select: { id: true },
+      take: 500,
+    });
+
+    let purged = 0;
+    for (const { id } of expired) {
+      try {
+        await this.hardDeleteAccount(id);
+        purged++;
+      } catch (err) {
+        this.logger.error(
+          `[CRON] Failed to purge account ${id}: ${(err as Error).message}`,
+        );
+      }
+    }
+
+    if (expired.length > 0) {
+      this.logger.log(
+        `[CRON] purgeDeletedAccounts: purged ${purged}/${expired.length}`,
+      );
+    }
+    return { purged, found: expired.length };
+  }
+
+  private async hardDeleteAccount(authId: string) {
+    // Most related records are removed via FK onDelete: Cascade from Auth.
+    // SlotLock has no declared relation in Prisma schema, so clean it manually.
+    const ownerTurfIds = (
+      await this.prisma.turf.findMany({
+        where: { owner: { authId } },
+        select: { id: true },
+      })
+    ).map((t) => t.id);
+
+    await this.prisma.$transaction(async (tx) => {
+      await (tx as any).slotLock.deleteMany({ where: { userId: authId } });
       if (ownerTurfIds.length > 0) {
         await (tx as any).slotLock.deleteMany({
           where: { turfId: { in: ownerTurfIds } },
         });
       }
-
-      // Delete root auth record; cascades remove dependent data
-      await tx.auth.delete({
-        where: { id: authId },
+      await tx.auth.deleteMany({
+        where: { id: authId, isActive: false, deletedAt: { not: null } },
       });
     });
 
-    return {
-      success: true,
-      message: 'Account deleted successfully',
-    };
+    await this.cacheService.invalidate(`auth:getMe:${authId}`);
+    this.logger.log({ event: 'account_purged', authId });
   }
 
   // ─────────────────────────────────────────

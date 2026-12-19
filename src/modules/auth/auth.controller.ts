@@ -173,7 +173,11 @@ export class AuthController {
   @Throttle({ strict: { limit: 3, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Soft delete current account' })
-  @ApiResponse({ status: 200, description: 'Account queued for deletion' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Account deactivated; permanently erased after 30 days (permanentDeletionAt)',
+  })
   async deleteAccount(@Req() req: any, @Body() dto: DeleteAccountDto) {
     return this.authService.deleteAccount(req.user.authId, dto);
   }

@@ -26,6 +26,8 @@ const mockPrisma = {
     create: jest.fn(),
     update: jest.fn(),
     delete: jest.fn(),
+    deleteMany: jest.fn(),
+    findMany: jest.fn(),
   },
   otpEntry: {
     create: jest.fn(),
@@ -41,7 +43,8 @@ const mockPrisma = {
   },
   userProfile: { findUnique: jest.fn(), create: jest.fn() },
   ownerProfile: { findUnique: jest.fn(), create: jest.fn() },
-  turf: { findMany: jest.fn() },
+  turf: { findMany: jest.fn(), updateMany: jest.fn() },
+  fcmDevice: { updateMany: jest.fn() },
   slotLock: { deleteMany: jest.fn() },
   $executeRaw: jest.fn(),
   $transaction: jest.fn(async (arg: any) => {
@@ -288,23 +291,42 @@ describe('AuthService', () => {
   });
 
   describe('deleteAccount()', () => {
-    it('should hard delete account and related slot locks', async () => {
-      mockPrisma.auth.findUnique.mockResolvedValue({ id: 'auth-1' });
+    it('should soft delete: deactivate, revoke sessions, hide turfs', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({
+        id: 'auth-1',
+        isActive: true,
+        deletedAt: null,
+      });
       mockCache.get.mockResolvedValueOnce('token');
-      mockCache.invalidate.mockResolvedValue(undefined);
-      mockPrisma.ownerProfile.findUnique.mockResolvedValue({ id: 'owner-1' });
-      mockPrisma.turf.findMany.mockResolvedValue([{ id: 'turf-1' }]);
-      mockPrisma.slotLock.deleteMany.mockResolvedValue({ count: 1 });
-      mockPrisma.auth.delete.mockResolvedValue({ id: 'auth-1' });
 
       const result = await service.deleteAccount('auth-1', {
         sessionToken: 'token',
       });
 
       expect(result.success).toBe(true);
-      expect(mockPrisma.auth.delete).toHaveBeenCalledWith({
+      expect(mockPrisma.auth.delete).not.toHaveBeenCalled();
+      expect(mockPrisma.auth.update).toHaveBeenCalledWith({
         where: { id: 'auth-1' },
+        data: expect.objectContaining({
+          isActive: false,
+          deletedAt: expect.any(Date),
+        }),
       });
+      expect(mockPrisma.session.updateMany).toHaveBeenCalled();
+      expect(mockPrisma.turf.updateMany).toHaveBeenCalled();
+      const days =
+        (result.permanentDeletionAt.getTime() - result.deletedAt.getTime()) /
+        (24 * 60 * 60 * 1000);
+      expect(days).toBe(30);
+    });
+
+    it('should reject without a verified OTP token', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({ id: 'auth-1' });
+      mockCache.get.mockResolvedValueOnce('other-token');
+
+      await expect(
+        service.deleteAccount('auth-1', { sessionToken: 'token' }),
+      ).rejects.toThrow(UnauthorizedException);
     });
 
     it('should throw NotFoundException if auth not found', async () => {
@@ -313,6 +335,27 @@ describe('AuthService', () => {
       await expect(
         service.deleteAccount('bad-id', { sessionToken: 'token' }),
       ).rejects.toThrow(NotFoundException);
+    });
+  });
+
+  describe('purgeDeletedAccounts()', () => {
+    it('should hard delete only accounts past the 30-day window', async () => {
+      mockPrisma.auth.findMany.mockResolvedValue([{ id: 'auth-old' }]);
+      mockPrisma.turf.findMany.mockResolvedValue([]);
+      mockPrisma.slotLock.deleteMany.mockResolvedValue({ count: 0 });
+      mockPrisma.auth.deleteMany.mockResolvedValue({ count: 1 });
+
+      const result = await service.purgeDeletedAccounts();
+
+      const where = mockPrisma.auth.findMany.mock.calls[0][0].where;
+      expect(where.isActive).toBe(false);
+      const cutoffDays =
+        (Date.now() - where.deletedAt.lte.getTime()) / (24 * 60 * 60 * 1000);
+      expect(Math.round(cutoffDays)).toBe(30);
+      expect(mockPrisma.auth.deleteMany).toHaveBeenCalledWith({
+        where: { id: 'auth-old', isActive: false, deletedAt: { not: null } },
+      });
+      expect(result).toEqual({ purged: 1, found: 1 });
     });
   });
 
