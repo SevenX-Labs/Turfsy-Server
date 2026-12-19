@@ -792,6 +792,27 @@ export class AuthService {
   }
 
   // ─────────────────────────────────────────
+  // GET /lock-status — used by the app's lock screen
+  // ─────────────────────────────────────────
+
+  async getLockStatus(authId: string) {
+    const auth = await this.prisma.auth.findUnique({
+      where: { id: authId },
+      select: { mpinHash: true, mpinLockedUntil: true, isActive: true },
+    });
+    if (!auth || !auth.isActive) {
+      throw new NotFoundException('User not found');
+    }
+    const locked = !!auth.mpinLockedUntil && auth.mpinLockedUntil > new Date();
+    return {
+      success: true,
+      isMpinSet: !!auth.mpinHash,
+      isLocked: locked,
+      lockedUntil: locked ? auth.mpinLockedUntil : null,
+    };
+  }
+
+  // ─────────────────────────────────────────
   // GET /get-me (cached for 2 minutes)
   // ─────────────────────────────────────────
 

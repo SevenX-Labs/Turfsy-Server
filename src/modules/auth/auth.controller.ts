@@ -282,6 +282,18 @@ export class AuthController {
   //  MPIN ENDPOINTS (authenticated via JWT)
   // ═══════════════════════════════════════════
 
+  @Get('lock-status')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth('JWT-auth')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Whether an MPIN is set and whether MPIN entry is locked',
+  })
+  @ApiResponse({ status: 200, description: 'Lock status' })
+  async lockStatus(@Req() req: any) {
+    return this.authService.getLockStatus(req.user.authId);
+  }
+
   @Post('create-mpin')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth('JWT-auth')

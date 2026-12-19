@@ -483,6 +483,25 @@ describe('AuthService', () => {
     });
   });
 
+  describe('getLockStatus()', () => {
+    it('reports whether an MPIN is set and locked', async () => {
+      const future = new Date(Date.now() + 60_000);
+      mockPrisma.auth.findUnique.mockResolvedValue({ mpinHash: 'h', mpinLockedUntil: future, isActive: true });
+
+      const res = await service.getLockStatus('auth-1');
+
+      expect(res).toEqual({ success: true, isMpinSet: true, isLocked: true, lockedUntil: future });
+    });
+
+    it('reports no MPIN for a fresh account', async () => {
+      mockPrisma.auth.findUnique.mockResolvedValue({ mpinHash: null, mpinLockedUntil: null, isActive: true });
+
+      const res = await service.getLockStatus('auth-1');
+
+      expect(res).toEqual({ success: true, isMpinSet: false, isLocked: false, lockedUntil: null });
+    });
+  });
+
   describe('purgeDeletedAccounts()', () => {
     it('should hard delete only accounts past the 30-day window', async () => {
       mockPrisma.auth.findMany.mockResolvedValue([{ id: 'auth-old' }]);
