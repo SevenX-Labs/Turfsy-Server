@@ -132,6 +132,65 @@ describe('AuthService', () => {
       expect(mockCache.set).toHaveBeenCalled();
     });
 
+    describe('review test account', () => {
+      const withReviewEnv = () =>
+        mockConfig.get.mockImplementation((key: string, def?: any) => {
+          if (key === 'REVIEW_TEST_PHONE') return '9999900000';
+          if (key === 'REVIEW_TEST_OTP') return '246810';
+          return def ?? '7';
+        });
+      afterEach(() =>
+        mockConfig.get.mockImplementation((_key: string, def?: any) => def ?? '7'),
+      );
+
+      it('uses the fixed OTP for the review number and skips SMS', async () => {
+        withReviewEnv();
+        mockPrisma.auth.findUnique.mockResolvedValue({
+          id: 'auth-r', phone: '9999900000', isActive: true, role: Role.USER,
+        });
+        (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-otp');
+        const randomOtpSpy = jest.spyOn(service as any, 'generateOtp');
+
+        await service.login({ phone: '9999900000' }, '', '', Role.USER);
+
+        expect(bcrypt.hash).toHaveBeenCalledWith('246810', expect.anything());
+        expect(randomOtpSpy).not.toHaveBeenCalled();
+      });
+
+      it('still uses a random OTP for other numbers', async () => {
+        withReviewEnv();
+        mockPrisma.auth.findUnique.mockResolvedValue({
+          id: 'auth-1', phone: '9876543210', isActive: true, role: Role.USER,
+        });
+        (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-otp');
+        const genSpy = jest.spyOn(service as any, 'generateOtp');
+
+        await service.login({ phone: '9876543210' }, '', '', Role.USER);
+
+        expect(genSpy).toHaveBeenCalled();
+        expect(bcrypt.hash).not.toHaveBeenCalledWith('246810', expect.anything());
+      });
+
+      it('reactivates the review account if a reviewer deleted it', async () => {
+        withReviewEnv();
+        mockPrisma.auth.findUnique.mockResolvedValue({
+          id: 'auth-r', phone: '9999900000', isActive: false, deletedAt: new Date(), role: Role.USER,
+        });
+        mockPrisma.auth.update.mockResolvedValue({
+          id: 'auth-r', phone: '9999900000', isActive: true, deletedAt: null, role: Role.USER,
+        });
+        (bcrypt.hash as jest.Mock).mockResolvedValue('hashed-otp');
+
+        const res = await service.login({ phone: '9999900000' }, '', '', Role.USER);
+
+        expect(res.success).toBe(true);
+        expect(mockPrisma.auth.update).toHaveBeenCalledWith({
+          where: { id: 'auth-r' },
+          data: { isActive: true, deletedAt: null },
+        });
+      });
+    });
+
     it('should throw UnauthorizedException if account is deactivated', async () => {
       mockPrisma.auth.findUnique.mockResolvedValue({
         id: 'auth-1',

@@ -491,6 +491,43 @@ export class EmailService implements OnModuleInit {
     );
   }
 
+  /** Sends a user report about a public review to the moderation inbox. */
+  async sendReviewReport(report: {
+    reviewId: string;
+    turfName: string;
+    reviewerName: string;
+    rating: number;
+    comment: string;
+    reason: string;
+    details?: string;
+    reporterAuthId: string;
+  }) {
+    const to = (
+      this.configService.get<string>('MODERATION_EMAIL') || 'sahil@sevenxlabs.in'
+    ).trim();
+    const esc = (v: unknown) =>
+      String(v ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    const rows: [string, unknown][] = [
+      ['Reason', report.reason],
+      ['Details', report.details || '-'],
+      ['Turf', report.turfName],
+      ['Reviewer', report.reviewerName],
+      ['Rating', report.rating],
+      ['Review', report.comment],
+      ['Review ID (turf_ratings)', report.reviewId],
+      ['Reported by (auth ID)', report.reporterAuthId],
+    ];
+    const html = `<h2>Review reported on Turfzy</h2><table cellpadding="6" border="1" style="border-collapse:collapse">${rows
+      .map(([k, v]) => `<tr><td><b>${esc(k)}</b></td><td>${esc(v)}</td></tr>`)
+      .join('')}</table><p>Please review within 24 hours and remove it if it breaks the Community Guidelines.</p>`;
+    const text = rows.map(([k, v]) => `${k}: ${v ?? ''}`).join('\n');
+    return this.sendMail(to, `Review reported: ${report.reason} - ${report.turfName}`, html, text);
+  }
+
   private async sendMail(to: string, subject: string, html: string, text?: string) {
     const sender =
       (

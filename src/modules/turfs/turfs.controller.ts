@@ -23,6 +23,7 @@ import {
   FileInterceptor,
 } from '@nestjs/platform-express';
 import { TurfsService } from './turfs.service';
+import { ReportReviewDto } from './dto/report-review.dto';
 import { UploadService } from '../upload/upload.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { TurfStatus, SportsType } from '@prisma/client';
@@ -368,6 +369,19 @@ export class TurfsController {
 
   // 5. Get Turf Details (Consumer View)
   @UseGuards(OptionalJwtAuthGuard)
+  // Report a review shown on a turf page
+  @Post('reviews/:reviewId/report')
+  @UseGuards(JwtAuthGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  async reportReview(
+    @Req() req: any,
+    @Param('reviewId') reviewId: string,
+    @Body() dto: ReportReviewDto,
+  ) {
+    return this.turfsService.reportReview(reviewId, req.user.authId, dto);
+  }
+
   @Get(':turfId')
   @SkipThrottle()
   @HttpCode(HttpStatus.OK)

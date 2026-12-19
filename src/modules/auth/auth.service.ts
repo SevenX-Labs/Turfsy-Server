@@ -52,6 +52,24 @@ export class AuthService {
     return Math.floor(100000 + Math.random() * 900000).toString();
   }
 
+  /**
+   * Fixed OTP for the app-store review account (Google Play "App access").
+   * Enabled only when both REVIEW_TEST_PHONE (10 digits) and REVIEW_TEST_OTP
+   * (6 digits) are set. Returns null for every other number.
+   */
+  private reviewTestOtp(phone: string): string | null {
+    const testPhone = (this.config.get<string>('REVIEW_TEST_PHONE') || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    const testOtp = (this.config.get<string>('REVIEW_TEST_OTP') || '').trim();
+    if (testPhone.length !== 10 || !/^\d{6}$/.test(testOtp)) return null;
+    return phone.replace(/\D/g, '').slice(-10) === testPhone ? testOtp : null;
+  }
+
+  private otpForLogin(phone: string): string {
+    return this.reviewTestOtp(phone) ?? this.generateOtp();
+  }
+
   private async hashOtp(otp: string): Promise<string> {
     return bcrypt.hash(otp, 10);
   }
@@ -59,11 +77,14 @@ export class AuthService {
   private async sendOtpViaSms(phone: string, otp: string): Promise<void> {
     const formattedPhone = phone.replace(/\D/g, "").slice(-10);
 
-    // Keep logging OTP for visibility and testing on Render
+    if (this.reviewTestOtp(phone)) {
+      this.logger.log({ event: 'review_test_login', phone: formattedPhone });
+      return;
+    }
+
     this.logger.log({
       message: `Sending OTP to ${formattedPhone}`,
       phone: formattedPhone,
-      otp,
     });
 
     const apiKey =
@@ -220,6 +241,13 @@ export class AuthService {
     await this.enforceOtpRateLimits(phone, ip);
 
     let auth = await this.prisma.auth.findUnique({ where: { phone } });
+    if (auth && !auth.isActive && auth.deletedAt && this.reviewTestOtp(phone)) {
+      // Reviewers may test "Delete account"; keep the review login usable.
+      auth = await this.prisma.auth.update({
+        where: { id: auth.id },
+        data: { isActive: true, deletedAt: null },
+      });
+    }
     if (auth && !auth.isActive && auth.deletedAt) {
       throw new ForbiddenException(
         'This account has been deleted. Please contact support if you believe this is a mistake.',
@@ -242,7 +270,7 @@ export class AuthService {
       throw new UnauthorizedException('Account is deactivated');
     }
 
-    const otp = this.generateOtp();
+    const otp = this.otpForLogin(phone);
     const hashedOtp = await this.hashOtp(otp);
     const expiresAt = new Date(Date.now() + this.OTP_EXPIRY_SECONDS * 1000);
     const sessionToken = crypto.randomUUID();
@@ -466,7 +494,7 @@ export class AuthService {
       }
     }
 
-    const otp = this.generateOtp();
+    const otp = this.otpForLogin(phone);
     const hashedOtp = await this.hashOtp(otp);
     const expiresAt = new Date(Date.now() + this.OTP_EXPIRY_SECONDS * 1000);
 

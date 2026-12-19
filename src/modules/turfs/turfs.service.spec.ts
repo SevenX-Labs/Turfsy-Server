@@ -2,6 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { TurfsService } from './turfs.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CacheService } from '../../common/services/cache.service';
+import { EmailService } from '../../common/email/email.service';
+import { NotFoundException } from '@nestjs/common';
 import { TurfPaymentPreference, SportsType } from '@prisma/client';
 
 const mockPrisma = {
@@ -14,7 +16,12 @@ const mockPrisma = {
     update: jest.fn(),
     findFirstOrThrow: jest.fn(),
   },
+  turfRating: { findUnique: jest.fn() },
 };
+
+const mockEmail = { sendReviewReport: jest.fn() };
+const mockCacheGet = jest.fn();
+const mockCacheSet = jest.fn();
 
 describe('TurfsService', () => {
   let service: TurfsService;
@@ -27,12 +34,13 @@ describe('TurfsService', () => {
         {
           provide: CacheService,
           useValue: {
-            get: jest.fn(),
-            set: jest.fn(),
+            get: mockCacheGet,
+            set: mockCacheSet,
             del: jest.fn(),
             invalidate: jest.fn(),
           },
         },
+        { provide: EmailService, useValue: mockEmail },
       ],
     }).compile();
 
@@ -45,6 +53,43 @@ describe('TurfsService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  describe('reportReview', () => {
+    const review = {
+      id: 'r1', turfId: 't1', rating: 1, review: 'bad words',
+      turf: { name: 'Green Turf' },
+      user: { userProfile: { name: 'Asha' } },
+    };
+
+    it('emails the moderation inbox once per reporter', async () => {
+      mockPrisma.turfRating.findUnique.mockResolvedValue(review);
+      mockCacheGet.mockResolvedValueOnce(undefined);
+
+      const res = await service.reportReview('r1', 'auth-1', { reason: 'OFFENSIVE' });
+
+      expect(res.success).toBe(true);
+      expect(mockEmail.sendReviewReport).toHaveBeenCalledWith(
+        expect.objectContaining({ reviewId: 'r1', reason: 'OFFENSIVE', turfName: 'Green Turf' }),
+      );
+      expect(mockCacheSet).toHaveBeenCalled();
+    });
+
+    it('does not email again for a repeat report', async () => {
+      mockPrisma.turfRating.findUnique.mockResolvedValue(review);
+      mockCacheGet.mockResolvedValueOnce(true);
+
+      await service.reportReview('r1', 'auth-1', { reason: 'SPAM' });
+
+      expect(mockEmail.sendReviewReport).not.toHaveBeenCalled();
+    });
+
+    it('throws when the review does not exist', async () => {
+      mockPrisma.turfRating.findUnique.mockResolvedValue(null);
+      await expect(
+        service.reportReview('nope', 'auth-1', { reason: 'SPAM' }),
+      ).rejects.toThrow(NotFoundException);
+    });
   });
 
   describe('createTurf', () => {

@@ -6,6 +6,8 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CacheService } from '../../common/services/cache.service';
+import { EmailService } from '../../common/email/email.service';
+import { ReportReviewDto } from './dto/report-review.dto';
 import { CreateTurfDto } from '../owner-profile/dto/create-turf.dto';
 import { UpdateTurfDto } from '../owner-profile/dto/update-turf.dto';
 import {
@@ -21,7 +23,42 @@ export class TurfsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cache: CacheService,
+    private readonly email: EmailService,
   ) {}
+
+  // Report a public review (Google Play UGC policy): emails the moderation inbox.
+  async reportReview(reviewId: string, reporterAuthId: string, dto: ReportReviewDto) {
+    const review = await this.prisma.turfRating.findUnique({
+      where: { id: reviewId },
+      include: {
+        turf: { select: { name: true } },
+        user: { include: { userProfile: { select: { name: true } } } },
+      },
+    });
+    if (!review) {
+      throw new NotFoundException('Review not found');
+    }
+
+    // One report per user per review; repeat reports are accepted silently.
+    const dedupeKey = `review-report:${reviewId}:${reporterAuthId}`;
+    if (await this.cache.get<boolean>(dedupeKey)) {
+      return { success: true, message: 'Thanks, we have received your report.' };
+    }
+
+    await this.email.sendReviewReport({
+      reviewId,
+      turfName: review.turf?.name || review.turfId,
+      reviewerName: review.user?.userProfile?.name || 'Anonymous',
+      rating: review.rating,
+      comment: review.review || '',
+      reason: dto.reason,
+      details: dto.details,
+      reporterAuthId,
+    });
+    await this.cache.set(dedupeKey, true, 1000 * 60 * 60 * 24 * 30);
+
+    return { success: true, message: 'Thanks, we have received your report.' };
+  }
 
   // 1. Create a Turf
   async createTurf(authId: string, dto: CreateTurfDto) {
